@@ -1,5 +1,7 @@
 ﻿# Gex: The Media Dimension Collection (Native N64 PC Recompilation)
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com" height="48"></picture></a>
+
 Native static recompilations of **Gex 64: Enter the Gecko (`NX2E`)** and **Gex 3: Deep Cover Gecko (`NX3E`)** for Windows PC, featuring a Direct3D 11 hardware GPU renderer, N64 3-point texture filtering, 1x–3x internal resolution scaling, unstretched widescreen & 4:3 modes, Controller Pak saves, XInput Rumble Pak vibration, and a unified auto-building launcher.
 
 > **Legal Notice:** This release contains **zero copyrighted ROM files or game assets**. You must supply your own legally dumped `.z64` / `.n64` / `.v64` ROM files.
