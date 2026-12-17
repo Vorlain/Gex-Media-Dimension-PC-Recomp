@@ -4,14 +4,9 @@
     "program": ["GexLauncher.exe"]
   },
   "game": {
-    "gex64": {
-      "name": "Gex 64: Enter the Gecko ROM (.z64 / .n64 / .v64)",
-      "destination": "N64_ROMs/Gex64.z64"
-    },
-    "gex3": {
-      "name": "Gex 3: Deep Cover Gecko ROM (.z64 / .n64 / .v64)",
-      "destination": "N64_ROMs/Gex3.z64"
-    }
+    "label": "Gex 64 or Gex 3 N64 ROM (.z64 / .n64 / .v64)",
+    "extensions": [".z64", ".n64", ".v64"],
+    "destination": "N64_ROMs"
   },
   "settings": [
     {
