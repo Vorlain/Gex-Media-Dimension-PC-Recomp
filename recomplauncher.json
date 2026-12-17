@@ -1,0 +1,20 @@
+{
+  "collection": "Gex: The Media Dimension Collection",
+  "games": [
+    { "id": "NX2E", "title": "Gex 64: Enter the Gecko", "exe": "D:\\Recompile Projects\\Completed_Projects\\Gex 64\\Gex64_Recomp\\build\\Release\\NX2E_Recomp.exe", "rom": "" },
+    { "id": "NX3E", "title": "Gex 3: Deep Cover Gecko", "exe": "D:\\Recompile Projects\\Completed_Projects\\Gex 64\\Gex3_Recomp\\build\\Release\\NX3E_Recomp.exe", "rom": "" }
+  ],
+  "paths": {
+    "gex64_rom": "",
+    "gex3_rom": ""
+  },
+  "settings": {
+    "resolution": "auto",
+    "res_scale": 3,
+    "texture_filter": "n64_3point",
+    "fullscreen": true,
+    "aspect_mode": "widescreen",
+    "controller_type": "auto",
+    "rumble": true
+  }
+}

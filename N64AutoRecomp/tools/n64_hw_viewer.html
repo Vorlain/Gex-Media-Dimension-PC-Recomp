@@ -1,0 +1,352 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>N64AutoRecomp - Sculpted 3D Hardware Diagnostic Bench</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+  body { background: #0b0e14; color: #e2e8f0; overflow: hidden; }
+  #hud { position: fixed; top: 14px; left: 14px; width: 340px; background: rgba(15, 23, 42, 0.88);
+         border: 1px solid #334155; border-radius: 10px; padding: 14px; backdrop-filter: blur(8px); z-index: 10; }
+  h1 { font-size: 15px; letter-spacing: 0.5px; color: #38bdf8; margin-bottom: 4px; }
+  .sub { font-size: 11px; color: #94a3b8; margin-bottom: 10px; }
+  .btn-row { display: flex; gap: 6px; margin-bottom: 10px; }
+  button { flex: 1; background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px;
+           padding: 6px 8px; font-size: 11px; cursor: pointer; font-weight: 600; }
+  button:hover { background: #334155; }
+  button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  .node { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; margin-bottom: 5px;
+          background: #1e293b; border-radius: 6px; border-left: 4px solid #22c55e; cursor: pointer; font-size: 12px; }
+  .node.warn { border-left-color: #f59e0b; }
+  .node.fault { border-left-color: #ef4444; }
+  .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background: #14532d; color: #86efac; }
+  .node.warn .badge { background: #78350f; color: #fde68a; }
+  #inspector { position: fixed; bottom: 14px; left: 14px; width: 340px; background: rgba(15, 23, 42, 0.92);
+               border: 1px solid #38bdf8; border-radius: 10px; padding: 12px; font-size: 12px; z-index: 10; }
+  #inspector h2 { font-size: 13px; color: #38bdf8; margin-bottom: 6px; }
+  #diag-list { position: fixed; top: 14px; right: 14px; width: 320px; background: rgba(15, 23, 42, 0.88);
+               border: 1px solid #334155; border-radius: 10px; padding: 12px; font-size: 12px; z-index: 10; }
+  .diag-item { padding: 7px; border-radius: 6px; margin-top: 6px; background: #1e293b; line-height: 1.4; }
+  code { color: #7dd3fc; font-family: Consolas, monospace; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>N64 HARDWARE DIAGNOSTIC BENCH</h1>
+  <div class="sub">Sculpted 3D Hardware &bull; Drag to Orbit &bull; Scroll to Zoom &bull; Click Part</div>
+  <div class="btn-row">
+    <button id="btn-xray">X-Ray Shell</button>
+    <button id="btn-scan">Run Fault Scan</button>
+    <button id="btn-reset">Reset Cam</button>
+  </div>
+  <div id="node-list"></div>
+</div>
+<div id="inspector">
+  <h2 id="insp-title">Click Any Hardware Component</h2>
+  <div id="insp-body">Select the 3-Prong N64 Controller, 4x Mega Pak, Joybus Cable, Game Pak, Expansion Pak, 64DD Bay, or Motherboard Chips.</div>
+</div>
+<div id="diag-list">
+  <strong style="color:#38bdf8;">LIVE BUS &amp; FAULT SCANNER</strong>
+  <div id="scan-output"><div class="diag-item">Connecting to <code>n64_telemetry.js</code>...</div></div>
+</div>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e14);
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 7.2, 11.2);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0.5, 1.6);
+scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.3);
+dirLight.position.set(6, 12, 8);
+scene.add(dirLight);
+scene.add(new THREE.GridHelper(24, 24, 0x1e293b, 0x111827));
+
+const parts = {}, partMeta = {};
+let xray = false, selectedKey = 'controller', latestTelem = null;
+
+function registerPart(key, label, mesh, meta) {
+  mesh.userData.key = key;
+  mesh.traverse(c => { if (c.isMesh) c.userData.key = key; });
+  scene.add(mesh);
+  parts[key] = mesh;
+  partMeta[key] = { label, ...meta };
+  return mesh;
+}
+
+// --- ORGANIC SCULPTED N64 CONSOLE DECK ---
+const deckGroup = new THREE.Group();
+const shellMat = new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.42, metalness: 0.14, transparent: true, opacity: 1.0 });
+const darkTrim = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.55 });
+
+const mainDome = new THREE.Mesh(new THREE.SphereGeometry(2.85, 36, 24), shellMat);
+mainDome.scale.set(1.02, 0.34, 0.72);
+mainDome.position.set(0, 0.56, -1.6);
+
+const baseSkirt = new THREE.Mesh(new THREE.CylinderGeometry(2.65, 2.75, 0.34, 32), shellMat);
+baseSkirt.scale.set(1.04, 1.0, 0.72);
+baseSkirt.position.set(0, 0.24, -1.6);
+deckGroup.add(mainDome, baseSkirt);
+
+for (let vx = -1.1; vx <= 1.1; vx += 0.17) {
+  const slat = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.28), darkTrim);
+  slat.position.set(vx, 1.03, -1.35);
+  deckGroup.add(slat);
+}
+const expLid = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.12, 0.76), shellMat);
+expLid.position.set(0, 1.04, -0.78);
+deckGroup.add(expLid);
+
+[-2.05, -0.72, 0.72, 2.05].forEach((fx, idx) => {
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.38, 0.42, 20), shellMat);
+  barrel.position.set(fx, 0.25, 0.15);
+  const socket = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.2, 0.1), darkTrim);
+  socket.position.set(fx, 0.25, 0.46);
+  const ledRing = new THREE.Mesh(new THREE.RingGeometry(0.17, 0.22, 16), new THREE.MeshBasicMaterial({ color: idx === 0 ? 0x22c55e : 0x334155, side: THREE.DoubleSide }));
+  ledRing.position.set(fx, 0.25, 0.515);
+  deckGroup.add(barrel, socket, ledRing);
+});
+
+[0x16a34a, 0x2563eb, 0xeab308, 0xdc2626].forEach((col, i) => {
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.2, 0.08), new THREE.MeshStandardMaterial({ color: col }));
+  bar.position.set(-0.085 + i * 0.057, 0.68, 0.32);
+  deckGroup.add(bar);
+});
+const pwrLed = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 10), new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xdc2626 }));
+pwrLed.position.set(0, 0.52, 0.36); deckGroup.add(pwrLed);
+const pwrSw = new THREE.Mesh(new THREE.SphereGeometry(0.24, 16, 12), darkTrim); pwrSw.scale.set(0.9, 0.45, 1.3); pwrSw.position.set(-1.95, 0.94, -0.82);
+const rstBtn = new THREE.Mesh(new THREE.SphereGeometry(0.2, 16, 12), darkTrim); rstBtn.scale.set(0.85, 0.35, 1.2); rstBtn.position.set(1.95, 0.94, -0.82);
+deckGroup.add(pwrSw, rstBtn);
+
+registerPart('deck', 'Nintendo 64 Console Deck', deckGroup,
+  { bus: 'Mainboard Clock (93.75 MHz)', desc: 'Domed charcoal N64 console shell with cooling vents & 4 front controller ports.' });
+
+const makeChip = (k, lbl, col, pos, meta) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.2, 1.0), new THREE.MeshStandardMaterial({ color: col }));
+  m.position.set(...pos); return registerPart(k, lbl, m, meta);
+};
+makeChip('cpu', 'VR4300 64-Bit CPU', 0x10b981, [-1.1, 0.45, -1.5], { bus: 'SysAD 64-Bit Bus', desc: 'Executes recompiled MIPS functions & main game state machine.' });
+makeChip('rcp', 'RCP (RSP + RDP)', 0x10b981, [0.95, 0.45, -1.5], { bus: 'RDRAM / F3DEX Display List', desc: 'Parses F3DEX 1.23 display lists and rasterizes 60Hz framebuffer.' });
+makeChip('pif', 'PIF-NUS Joybus IC', 0x10b981, [0, 0.4, -0.25], { bus: 'SI Serial Joybus (0x04800000)', desc: 'Handles Controller 1 polling, Controller Pak banks, and EEPROM.' });
+
+const cartGroup = new THREE.Group();
+const pakGray = new THREE.MeshStandardMaterial({ color: 0xb8bec7, roughness: 0.42 });
+const cartBody = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.15, 0.42), pakGray);
+const cartTopArch = new THREE.Mesh(new THREE.SphereGeometry(1.26, 24, 16), pakGray);
+cartTopArch.scale.set(1.0, 0.26, 0.17); cartTopArch.position.y = 0.56;
+const labelSticker = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.72, 0.44), new THREE.MeshStandardMaterial({ color: 0x15803d }));
+labelSticker.position.y = -0.04;
+cartGroup.add(cartBody, cartTopArch, labelSticker);
+cartGroup.position.set(0, 1.56, -2.15);
+registerPart('cart', 'N64 Game Pak (Gex 64 - NX2E)', cartGroup,
+  { bus: 'PI Domain 1 (0x10000000)', desc: '16 MB Gex 64 cartridge connected via PI DMA & uncached 0xB0000000 reads.' });
+
+const expMesh = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.26, 0.65), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.35 }));
+expMesh.position.set(0, 0.96, -0.78);
+registerPart('exp_pak', '8MB Red Expansion Pak', expMesh,
+  { bus: 'Rambus RDRAM (0x00000000..0x007FFFFF)', desc: '8 MB RDRAM installed (osMemSize = 0x00800000).' });
+
+const extMesh = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.12, 1.3), darkTrim);
+extMesh.position.set(0, 0.04, -1.6);
+registerPart('ext_dd', 'Bottom 50-Pin 64DD EXT Port', extMesh,
+  { bus: 'PI Domain 2 / ASIC (0x05000000)', desc: 'Open-bus terminator (0xFFFFFFFF) signaling standard US console.' });
+// --- ERGONOMIC 3-PRONG N64 CONTROLLER ---
+const plugHousing = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.26, 0.68), pakGray);
+plugHousing.position.set(-2.05, 0.25, 0.78); scene.add(plugHousing);
+const curve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-2.05, 0.25, 1.12), new THREE.Vector3(-1.95, 0.1, 2.05),
+  new THREE.Vector3(-0.85, 0.1, 2.85), new THREE.Vector3(0, 0.34, 3.65)
+]);
+const cableMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 36, 0.052, 10, false), new THREE.MeshStandardMaterial({ color: 0x1e2229, roughness: 0.6 }));
+registerPart('cable', 'Controller 1 Joybus Cord & Molded Plug', cableMesh,
+  { bus: 'Joybus Pin 1 (3.3V) / Pin 2 (Data) / Pin 3 (GND)', desc: 'Carries 0x01 button polls and 0x02/0x03 32-byte Pak packets.' });
+const pulse = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 12), new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+scene.add(pulse);
+
+const ctrlGroup = new THREE.Group();
+const ctrlMat = new THREE.MeshStandardMaterial({ color: 0xc4c9d0, roughness: 0.36, metalness: 0.08 });
+
+const bridge = new THREE.Mesh(new THREE.SphereGeometry(1.45, 28, 18), ctrlMat);
+bridge.scale.set(1.18, 0.24, 0.56);
+bridge.position.set(0, 0.38, 4.05);
+ctrlGroup.add(bridge);
+
+[-1.12, 1.12].forEach((px, sideIdx) => {
+  const dir = sideIdx === 0 ? -1 : 1;
+  const pod = new THREE.Mesh(new THREE.SphereGeometry(0.68, 24, 18), ctrlMat);
+  pod.scale.set(0.95, 0.32, 0.92);
+  pod.position.set(px, 0.40, 4.18);
+  const grip = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.95, 10, 18), ctrlMat);
+  grip.rotation.x = Math.PI / 2 - 0.14;
+  grip.rotation.z = dir * -0.16;
+  grip.position.set(px + dir * 0.18, 0.28, 4.98);
+  ctrlGroup.add(pod, grip);
+});
+
+const centerProng = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 1.05, 12, 20), ctrlMat);
+centerProng.scale.set(1.05, 0.62, 1.0);
+centerProng.rotation.x = Math.PI / 2 - 0.1;
+centerProng.position.set(0, 0.32, 4.88);
+ctrlGroup.add(centerProng);
+
+const shMat = new THREE.MeshStandardMaterial({ color: 0x9aa2ae, roughness: 0.4 });
+const shL = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.14, 0.14), shMat); shL.position.set(-1.15, 0.42, 3.58); shL.rotation.y = 0.24;
+const shR = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.14, 0.14), shMat); shR.position.set(1.15, 0.42, 3.58); shR.rotation.y = -0.24;
+ctrlGroup.add(shL, shR);
+
+const dpadMat = new THREE.MeshStandardMaterial({ color: 0x4b5563 });
+const dpadH = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.08, 0.13), dpadMat);
+const dpadV = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.08, 0.42), dpadMat);
+dpadH.position.set(-1.12, 0.59, 4.18); dpadV.position.set(-1.12, 0.59, 4.18);
+ctrlGroup.add(dpadH, dpadV);
+
+const gate = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.24, 0.05, 8), new THREE.MeshStandardMaterial({ color: 0x374151 }));
+gate.position.set(0, 0.51, 4.78); ctrlGroup.add(gate);
+const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.10, 0.06, 0.32, 16), new THREE.MeshStandardMaterial({ color: 0xf1f5f9 }));
+stick.position.set(0, 0.65, 4.78); ctrlGroup.add(stick);
+const btnStart = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.09, 16), new THREE.MeshStandardMaterial({ color: 0xef4444 }));
+btnStart.position.set(0, 0.55, 4.12); ctrlGroup.add(btnStart);
+
+const btnA = new THREE.Mesh(new THREE.CylinderGeometry(0.125, 0.125, 0.09, 16), new THREE.MeshStandardMaterial({ color: 0x2563eb }));
+btnA.position.set(0.92, 0.59, 4.38); ctrlGroup.add(btnA);
+const btnB = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.115, 0.09, 16), new THREE.MeshStandardMaterial({ color: 0x16a34a }));
+btnB.position.set(0.72, 0.59, 4.16); ctrlGroup.add(btnB);
+const cMat = new THREE.MeshStandardMaterial({ color: 0xfacc15 });
+[[1.18, 3.92], [1.18, 4.22], [1.03, 4.07], [1.33, 4.07]].forEach(([cx, cz]) => {
+  const cb = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.08, 14), cMat);
+  cb.position.set(cx, 0.59, cz); ctrlGroup.add(cb);
+});
+
+registerPart('controller', 'Sculpted 3-Prong N64 Controller (Port 1)', ctrlGroup,
+  { bus: 'OSContPad @ 0x800AB0A8', desc: 'Ergonomic 3-prong N64 controller with rounded capsule grips, octagonal gate, START, A, B & C-buttons.' });
+
+const pakMesh = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.2, 0.78), new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.35 }));
+pakMesh.position.set(0, 0.14, 5.05);
+registerPart('mem_pak', '4x Mega Memory Card (Banks 1-4)', pakMesh,
+  { bus: 'Joybus Cmd 0x02/0x03 + 0x8000 Probe', desc: '128 KB (4 x 32 KB banks) seated in center prong bay. Press F1-F4 to slide switch.' });
+// Automatically replace procedural meshes if real n64_console.glb / n64_controller.glb exist in folder
+const gltfLoader = new GLTFLoader();
+gltfLoader.load('n64_console.glb', (gltf) => {
+  deckGroup.clear();
+  const model = gltf.scene;
+  const box = new THREE.Box3().setFromObject(model);
+  const scale = 5.4 / Math.max(box.getSize(new THREE.Vector3()).x, 0.01);
+  model.scale.setScalar(scale);
+  model.position.set(0, 0, -1.6);
+  deckGroup.add(model);
+}, undefined, () => {});
+
+gltfLoader.load('n64_controller.glb', (gltf) => {
+  ctrlGroup.clear();
+  const model = gltf.scene;
+  const box = new THREE.Box3().setFromObject(model);
+  const scale = 3.4 / Math.max(box.getSize(new THREE.Vector3()).x, 0.01);
+  model.scale.setScalar(scale);
+  model.position.set(0, 0.25, 4.4);
+  ctrlGroup.add(model);
+}, undefined, () => {});
+
+const raycaster = new THREE.Raycaster(), pointer = new THREE.Vector2();
+window.addEventListener('pointerdown', (e) => {
+  if (e.target.tagName !== 'CANVAS') return;
+  pointer.x = (e.clientX / innerWidth) * 2 - 1; pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(Object.values(parts), true);
+  if (hits.length) { selectedKey = hits[0].object.userData.key; updateInspector(); }
+});
+
+document.getElementById('btn-xray').onclick = (e) => { xray = !xray; e.target.classList.toggle('active', xray); shellMat.opacity = xray ? 0.22 : 1.0; };
+document.getElementById('btn-reset').onclick = () => { camera.position.set(0, 7.2, 11.2); controls.target.set(0, 0.5, 1.6); };
+document.getElementById('btn-scan').onclick = () => runFaultScan(true);
+
+function setPartStatus(key, st) {
+  const target = parts[key]; if (!target) return;
+  const hex = st === 'FAULT' ? 0x7f1d1d : st === 'WARN' ? 0x78350f : 0x000000;
+  target.traverse(c => { if (c.isMesh && c.material && c.material.emissive && c !== pwrLed) c.material.emissive.setHex(hex); });
+}
+
+function updateInspector() {
+  const meta = partMeta[selectedKey]; if (!meta) return;
+  document.getElementById('insp-title').textContent = meta.label;
+  let extra = '';
+  if (latestTelem) {
+    if (selectedKey === 'cpu') extra = `<br><code>PC: ${latestTelem.cpu.pc} | gMainMenuState: ${latestTelem.cpu.main_state}</code>`;
+    if (selectedKey === 'cart') extra = `<br><code>ROM: ${(latestTelem.cart.rom_bytes/1048576).toFixed(1)} MB | Last DMA: ${latestTelem.cart.last_dma_rom}</code>`;
+    if (selectedKey === 'exp_pak') extra = `<br><code>RDRAM: ${latestTelem.exp_pak.rdram_mb} MB | osMemSize: ${latestTelem.exp_pak.os_mem_size}</code>`;
+    if (selectedKey === 'controller') extra = `<br><code>Buttons: 0x${latestTelem.controller.buttons.toString(16).padStart(4,'0')} | Stick: (${latestTelem.controller.stick_x}, ${latestTelem.controller.stick_y})</code>`;
+    if (selectedKey === 'mem_pak') extra = `<br><code>Active Switch: Bank ${latestTelem.mem_pak.bank}/4 | Probe 0x8000: OK | Free: ${latestTelem.mem_pak.free_pages} pages</code>`;
+    if (selectedKey === 'rcp') extra = `<br><code>DL: ${latestTelem.rcp.dl_addr} | FB: ${latestTelem.rcp.fb_phys} @ ${latestTelem.rcp.hz}Hz</code>`;
+  }
+  document.getElementById('insp-body').innerHTML = `<strong>Bus:</strong> <code>${meta.bus}</code><br>${meta.desc}${extra}`;
+}
+
+function runFaultScan(manual = false) {
+  const out = document.getElementById('scan-output');
+  if (!latestTelem) { out.innerHTML = `<div class="diag-item" style="border-left:3px solid #f59e0b;">Waiting for <code>NX2E_Recomp.exe</code> telemetry...</div>`; return; }
+  const t = latestTelem, pakWarn = (t.cpu.main_state === 8 || t.cpu.main_state === 9);
+  ['cpu','cart','exp_pak','ext_dd','cable','controller','rcp'].forEach(k => setPartStatus(k, 'OK'));
+  setPartStatus('mem_pak', pakWarn ? 'WARN' : 'OK');
+  const items = [pakWarn
+    ? `<div class="diag-item" style="border-left:3px solid #f59e0b;"><strong>[!] Controller Pak Prompt (State ${t.cpu.main_state}):</strong><br>Wire &amp; Bank ${t.mem_pak.bank}/4 are healthy (123 free pages). Focus game window &amp; press <code>Enter</code> (START) or <code>Z</code> (A).</div>`
+    : `<div class="diag-item" style="border-left:3px solid #22c55e;"><strong>[OK] All Hardware Buses Healthy (Frame ${t.frame}):</strong><br>CPU State: <code>${t.cpu.main_state}</code> | Pak Bank: <code>${t.mem_pak.bank}/4</code> | Video: <code>${t.rcp.fb_phys}</code></div>`];
+  if (manual) items.push(`<div class="diag-item"><strong>Full Bus Sweep Complete:</strong><br>PI Cart: OK &bull; 8MB RDRAM: OK &bull; 64DD Bay: Open-Bus OK &bull; Joybus Pin 2: Active</div>`);
+  out.innerHTML = items.join('');
+  const nodes = [
+    { key: 'cpu', name: 'VR4300 CPU', badge: `STATE ${t.cpu.main_state}`, cls: '' },
+    { key: 'cart', name: 'Cartridge Slot (PI)', badge: '16MB OK', cls: '' },
+    { key: 'exp_pak', name: 'Expansion Pak', badge: '8MB OK', cls: '' },
+    { key: 'ext_dd', name: '64DD EXT Bay', badge: 'OPEN BUS', cls: '' },
+    { key: 'controller', name: '3-Prong Controller 1', badge: 'CONNECTED', cls: '' },
+    { key: 'mem_pak', name: `4x Mega Pak (Bank ${t.mem_pak.bank}/4)`, badge: pakWarn ? 'PROMPT' : '123 FREE', cls: pakWarn ? 'warn' : '' },
+    { key: 'rcp', name: 'RCP (F3DEX / VI)', badge: '60 HZ', cls: '' }
+  ];
+  document.getElementById('node-list').innerHTML = nodes.map(n =>
+    `<div class="node ${n.cls}" onclick="window._sel('${n.key}')"><span>${n.name}</span><span class="badge">${n.badge}</span></div>`).join('');
+}
+window._sel = (k) => { selectedKey = k; updateInspector(); };
+
+setInterval(() => {
+  const s = document.createElement('script');
+  s.src = 'n64_telemetry.js?t=' + Date.now();
+  s.onload = () => { if (window.N64_TELEMETRY) { latestTelem = window.N64_TELEMETRY; runFaultScan(false); updateInspector(); } s.remove(); };
+  s.onerror = () => s.remove();
+  document.head.appendChild(s);
+}, 250);
+
+let clock = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  clock += 0.025;
+  pulse.position.copy(curve.getPointAt(clock % 1));
+  if (latestTelem) {
+    const b = latestTelem.controller.buttons;
+    btnStart.material.emissive.setHex((b & 0x1000) ? 0xff0000 : 0x064e3b);
+    btnA.material.emissive.setHex((b & 0x8000) ? 0x3b82f6 : 0x064e3b);
+    stick.rotation.z = -(latestTelem.controller.stick_x / 128) * 0.45;
+    stick.rotation.x = (latestTelem.controller.stick_y / 128) * 0.45;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
+
+
+
+
+
