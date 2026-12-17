@@ -1,20 +1,90 @@
-{
-  "collection": "Gex: The Media Dimension Collection",
-  "games": [
-    { "id": "NX2E", "title": "Gex 64: Enter the Gecko", "exe": "D:\\Recompile Projects\\Completed_Projects\\Gex 64\\Gex64_Recomp\\build\\Release\\NX2E_Recomp.exe", "rom": "" },
-    { "id": "NX3E", "title": "Gex 3: Deep Cover Gecko", "exe": "D:\\Recompile Projects\\Completed_Projects\\Gex 64\\Gex3_Recomp\\build\\Release\\NX3E_Recomp.exe", "rom": "" }
-  ],
-  "paths": {
-    "gex64_rom": "",
-    "gex3_rom": ""
+﻿{
+  "schemaVersion": 1,
+  "name": "Gex: The Media Dimension Collection",
+  "start": {
+    "program": ["GexLauncher.exe"]
   },
-  "settings": {
-    "resolution": "auto",
-    "res_scale": 3,
-    "texture_filter": "n64_3point",
-    "fullscreen": true,
-    "aspect_mode": "widescreen",
-    "controller_type": "auto",
-    "rumble": true
-  }
+  "game": {
+    "name": "Gex 64 / Gex 3 N64 ROMs (.z64 / .n64 / .v64)",
+    "destination": "N64_ROMs",
+    "required": false,
+    "extensions": [".z64", ".n64", ".v64"]
+  },
+  "games": [
+    {
+      "id": "NX2E",
+      "name": "Gex 64: Enter the Gecko",
+      "exe": "Gex64_Recomp\\build\\Release\\NX2E_Recomp.exe",
+      "rom": ""
+    },
+    {
+      "id": "NX3E",
+      "name": "Gex 3: Deep Cover Gecko",
+      "exe": "Gex3_Recomp\\build\\Release\\NX3E_Recomp.exe",
+      "rom": ""
+    }
+  ],
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Display Resolution",
+      "type": "select",
+      "default": "auto",
+      "options": ["auto", "640x480", "800x600", "1024x768", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "2560x1600", "3840x2160"],
+      "file": "n64_recomp.ini",
+      "key": "resolution"
+    },
+    {
+      "id": "res_scale",
+      "label": "Internal Render Scale",
+      "type": "select",
+      "default": "3",
+      "options": ["1", "2", "3"],
+      "file": "n64_recomp.ini",
+      "key": "res_scale"
+    },
+    {
+      "id": "texture_filter",
+      "label": "Texture Filtering",
+      "type": "select",
+      "default": "n64_3point",
+      "options": ["n64_3point", "nearest", "auto"],
+      "file": "n64_recomp.ini",
+      "key": "texture_filter"
+    },
+    {
+      "id": "aspect_mode",
+      "label": "Aspect Ratio",
+      "type": "select",
+      "default": "widescreen",
+      "options": ["widescreen", "4:3"],
+      "file": "n64_recomp.ini",
+      "key": "aspect_mode"
+    },
+    {
+      "id": "controller_type",
+      "label": "Controller Type",
+      "type": "select",
+      "default": "auto",
+      "options": ["auto", "xbox", "playstation", "nintendo", "keyboard"],
+      "file": "n64_recomp.ini",
+      "key": "controller_type"
+    },
+    {
+      "id": "fullscreen",
+      "label": "Borderless Fullscreen",
+      "type": "boolean",
+      "default": true,
+      "file": "n64_recomp.ini",
+      "key": "fullscreen"
+    },
+    {
+      "id": "rumble",
+      "label": "XInput Rumble Pak Vibration",
+      "type": "boolean",
+      "default": true,
+      "file": "n64_recomp.ini",
+      "key": "rumble"
+    }
+  ]
 }
