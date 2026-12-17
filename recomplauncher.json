@@ -1,15 +1,24 @@
 ﻿{
   "format": 1,
+  "name": "Gex: The Media Dimension Collection",
   "repo": "Vorlain/Gex-Media-Dimension-PC-Recomp",
   "inputs": [
     {
       "id": "game",
+      "label": "Gex 64: Enter the Gecko ROM (.z64, .n64, .v64)",
       "role": "game",
-      "label": "Your Gex 64 (NX2E) or Gex 3 (NX3E) N64 ROM (.z64, .n64, .v64)",
       "formats": [
         { "type": "file", "extensions": ["z64", "n64", "v64"] }
-      ],
-      "destination": "{install}/N64_ROMs"
+      ]
+    },
+    {
+      "id": "gex3",
+      "label": "Gex 3: Deep Cover Gecko ROM (.z64, .n64, .v64)",
+      "role": "game",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["z64", "n64", "v64"] }
+      ]
     }
   ],
   "start": {
