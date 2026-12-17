@@ -6,7 +6,6 @@
     {
       "id": "game",
       "label": "Gex 64: Enter the Gecko ROM (.z64, .n64, .v64)",
-      "role": "game",
       "formats": [
         { "type": "file", "extensions": ["z64", "n64", "v64"] }
       ]
@@ -14,7 +13,6 @@
     {
       "id": "gex3",
       "label": "Gex 3: Deep Cover Gecko ROM (.z64, .n64, .v64)",
-      "role": "game",
       "optional": true,
       "formats": [
         { "type": "file", "extensions": ["z64", "n64", "v64"] }
