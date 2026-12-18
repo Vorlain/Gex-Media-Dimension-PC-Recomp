@@ -19,7 +19,7 @@
     {
       "id": "gex3",
       "label": "Gex 3: Deep Cover Gecko ROM (USA .z64, .n64, .v64)",
-      "role": "game",
+      "role": "other",
       "optional": true,
       "into": "N64_ROMs",
       "formats": [
