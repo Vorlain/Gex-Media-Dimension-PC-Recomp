@@ -247,7 +247,7 @@ void save_launcher_settings(const GamePaths& paths, const LauncherSettings& s) {
     write_ini_file(paths.root_dir / "n64_recomp.ini", s);
     write_ini_file(paths.gex64_exe.parent_path() / "n64_recomp.ini", s);
     write_ini_file(paths.gex3_exe.parent_path() / "n64_recomp.ini", s);
-    save_recomp_launcher_json(paths, s);
+    // Keep official format: 1 recomplauncher.json intact
 }
 
 static bool run_hidden_cmd(const std::string& cmd) {
