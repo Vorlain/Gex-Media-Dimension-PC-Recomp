@@ -5,24 +5,30 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Gex 64: Enter the Gecko ROM (.z64, .n64, .v64)",
+      "label": "Gex 64: Enter the Gecko ROM (USA .z64, .n64, .v64)",
       "role": "game",
       "into": "N64_ROMs",
-      "name": "Gex64.z64",
       "formats": [
         { "type": "file", "extensions": ["z64", "n64", "v64"] }
-      ]
+      ],
+      "check": {
+        "n64_id": "X2",
+        "ids": ["NX2E"]
+      }
     },
     {
       "id": "gex3",
-      "label": "Gex 3: Deep Cover Gecko ROM (.z64, .n64, .v64)",
+      "label": "Gex 3: Deep Cover Gecko ROM (USA .z64, .n64, .v64)",
       "role": "game",
       "optional": true,
       "into": "N64_ROMs",
-      "name": "Gex3.z64",
       "formats": [
         { "type": "file", "extensions": ["z64", "n64", "v64"] }
-      ]
+      ],
+      "check": {
+        "n64_id": "X3",
+        "ids": ["NX3E"]
+      }
     }
   ],
   "start": {
