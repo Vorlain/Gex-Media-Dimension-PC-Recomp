@@ -1,5 +1,7 @@
 # Gex: The Media Dimension Collection (Native PC Recompilation — Windows & Linux)
 
+[![PayPal](https://shields.io)](https://paypal.me/DurstTerr)
+
 <a href="https://recomplauncher.com"><img alt="Get it on RecompLauncher" src="https://shields.io" height="36"></a>
 
 Native static recompilations of **Gex 64: Enter the Gecko (`NX2E`)** (**Windows & Linux**) and **Gex 3: Deep Cover Gecko (`NX3E`)** (**Windows**), featuring a hardware GPU renderer (**Direct3D 11** on Windows, **OpenGL 3.3 Core** on Linux), N64 3-point texture filtering, 1x–3x internal resolution scaling, unstretched widescreen & 4:3 modes, Controller Pak saves, Rumble Pak vibration, automatic discrete GPU selection, and a unified auto-building launcher.
@@ -45,6 +47,3 @@ Native static recompilations of **Gex 64: Enter the Gecko (`NX2E`)** (**Windows 
   * **Start:** `Enter`
   * **C-Buttons (Camera):** `I` / `J` / `K` / `L`
   * **L / R:** `Q` / `E`
-
-## Support
-[![PayPal](https://shields.io)](https://paypal.me/DurstTerr)
