@@ -45,3 +45,6 @@ Native static recompilations of **Gex 64: Enter the Gecko (`NX2E`)** (**Windows 
   * **Start:** `Enter`
   * **C-Buttons (Camera):** `I` / `J` / `K` / `L`
   * **L / R:** `Q` / `E`
+
+## Support
+[![PayPal](https://shields.io)](https://paypal.me/DurstTerr)
