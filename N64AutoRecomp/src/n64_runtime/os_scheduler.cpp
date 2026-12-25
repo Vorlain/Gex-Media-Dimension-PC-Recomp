@@ -5,7 +5,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#else
+#define _byteswap_ulong __builtin_bswap32
+#endif
 
 namespace n64_rt {
 
@@ -85,12 +89,21 @@ void OsScheduler::set_event_mesg(uint32_t event_id, uint32_t mq_vaddr, uint32_t 
 
 void OsScheduler::block_current(uint32_t mq) {
     if (!active_thread_ || !scheduler_fiber_) return;
+    static int blk_logs = 0;
+    if (++blk_logs <= 200) { if (active_thread_->rt) active_thread_->rt->log_trace(std::format("[SCHED_BLOCK] th={:#010x} mq={:#010x}", active_thread_->os_thread_vaddr, mq)); }
     active_thread_->wait_mq = mq;
+    if (active_thread_->rt) {
+        const auto& cs = active_thread_->rt->call_stack_;
+        const size_t n = cs.size() < 16 ? cs.size() : 16;
+        active_thread_->wait_call_stack.assign(cs.end() - static_cast<std::ptrdiff_t>(n), cs.end());
+    }
     SwitchToFiber(scheduler_fiber_);
 }
 
 void OsScheduler::yield_current() {
     if (!active_thread_ || !scheduler_fiber_) return;
+    static int yld_logs = 0;
+    if (++yld_logs <= 200) { if (active_thread_->rt) { std::string cs; if (active_thread_->os_thread_vaddr == 0x80020668u) { const auto& v = active_thread_->rt->call_stack_; for (size_t i = v.size() > 14 ? v.size() - 14 : 0; i < v.size(); ++i) cs += std::format("{:#010x} ", v[i]); } active_thread_->rt->log_trace(std::format("[SCHED_YIELD] th={:#010x} stack=[{}]", active_thread_->os_thread_vaddr, cs)); } }
     active_thread_->ran_this_tick = true;
     SwitchToFiber(scheduler_fiber_);
 }
@@ -108,6 +121,7 @@ void __stdcall OsScheduler::fiber_entry(void* param) {
         thread_ctx.r[29] = 0xFFFFFFFF803FFFF0ull;
     }
 
+    rt.log_trace(std::format("[FIBER] th={:#010x} entry={:#010x} start_sp={:#010x}", t->os_thread_vaddr, t->entry_vaddr, uint32_t(thread_ctx.r[29])));
     rt.call_vaddr(thread_ctx, t->entry_vaddr);
     t->finished = true;
     t->wait_mq = 0;
@@ -156,6 +170,7 @@ void OsScheduler::dispatch_next(RuntimeEnvironment& rt, CpuContext& ctx) {
             }
             if (t->wait_mq != 0 && mq_has_messages(t->wait_mq)) {
                 t->wait_mq = 0;
+                t->wait_call_stack.clear();
                 t->ran_this_tick = false;
             }
         }
@@ -203,7 +218,10 @@ void OsScheduler::dispatch_next(RuntimeEnvironment& rt, CpuContext& ctx) {
             ctx.rdram[run_ptr + 2] = uint8_t((best->os_thread_vaddr >> 8) & 0xFF);
             ctx.rdram[run_ptr + 3] = uint8_t(best->os_thread_vaddr & 0xFF);
         }
+        static int sw_logs = 0;
+        if (++sw_logs <= 2000) rt.log_trace(std::format("[SCHED_SW] -> th={:#010x} prio={} entry={:#010x} wait={:#010x}", best->os_thread_vaddr, best->priority, best->entry_vaddr, best->wait_mq));
         SwitchToFiber(best->fiber);
+        if (sw_logs <= 2000) rt.log_trace(std::format("[SCHED_BACK] <- th={:#010x} finished={} wait={:#010x}", best->os_thread_vaddr, best->finished, best->wait_mq));
         rt.flush_pending_gfx();
 
         best->saved_call_depth = rt.swap_call_depth(prev_depth);

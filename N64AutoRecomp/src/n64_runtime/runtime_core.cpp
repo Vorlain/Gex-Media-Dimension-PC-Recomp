@@ -11,6 +11,19 @@
 #include <fstream>
 #include <iostream>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#define _byteswap_ulong __builtin_bswap32
+#endif
+#endif
 
 namespace n64_rt {
 
@@ -220,13 +233,49 @@ RuntimeEnvironment::RuntimeEnvironment()
     load_graphics_config();
 }
 
+static std::filesystem::path resolve_n64_ini_path(bool for_write) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path exe_dir;
+#ifdef _WIN32
+    char buf[MAX_PATH]{};
+    if (GetModuleFileNameA(nullptr, buf, MAX_PATH) > 0) exe_dir = fs::path(buf).parent_path();
+#else
+    exe_dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
+    std::vector<fs::path> candidates = { fs::current_path(ec) / "n64_recomp.ini" };
+    if (!exe_dir.empty()) {
+        candidates.push_back(exe_dir / "n64_recomp.ini");
+        candidates.push_back(exe_dir / ".." / "n64_recomp.ini");
+        candidates.push_back(exe_dir / ".." / ".." / "n64_recomp.ini");
+        candidates.push_back(exe_dir / ".." / ".." / ".." / "n64_recomp.ini");
+    }
+    fs::path newest;
+    fs::file_time_type newest_time{};
+    bool found = false;
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
+            auto wt = fs::last_write_time(c, ec);
+            if (!found || wt > newest_time) {
+                newest = fs::weakly_canonical(c, ec);
+                newest_time = wt;
+                found = true;
+            }
+        }
+    }
+    if (found) return newest;
+    return for_write ? (fs::current_path(ec) / "n64_recomp.ini") : fs::path("n64_recomp.ini");
+}
+
+
 void RuntimeEnvironment::load_graphics_config() {
     int res_scale = 1;
     TextureFilterMode filter = TextureFilterMode::N64ThreePoint;
     bool fullscreen = false;
     int aspect_mode = 0;
     int window_w = 0, window_h = 0; // resolution=auto (default) or WIDTHxHEIGHT
-    const std::filesystem::path path = "n64_recomp.ini";
+
+    const std::filesystem::path path = resolve_n64_ini_path(false);
     const bool existed = std::filesystem::exists(path);
     if (existed) {
         std::ifstream in(path);
@@ -270,9 +319,7 @@ void RuntimeEnvironment::load_graphics_config() {
         }
     }
     // Upgrade old generated default configs (res_scale=2 with all other defaults untouched).
-    const bool legacy_default = existed && res_scale == 2 && filter == TextureFilterMode::N64ThreePoint &&
-                                !fullscreen && aspect_mode == 0;
-    if (legacy_default) res_scale = 1;
+    const bool legacy_default = false;
     renderer_.set_resolution_scale(res_scale);
     renderer_.set_texture_filter(filter);
     display_.set_aspect_mode(aspect_mode);
@@ -283,7 +330,8 @@ void RuntimeEnvironment::load_graphics_config() {
 }
 
 void RuntimeEnvironment::save_graphics_config() const {
-    std::ofstream out("n64_recomp.ini", std::ios::trunc);
+    const std::filesystem::path ini_out_path = resolve_n64_ini_path(true);
+    std::ofstream out(ini_out_path, std::ios::trunc);
     if (!out) return;
     const auto filter = renderer_.texture_filter();
     const char* filter_name = filter == TextureFilterMode::N64ThreePoint ? "n64_3point"
@@ -369,6 +417,15 @@ bool RuntimeEnvironment::load_rom(const std::filesystem::path& rom_path) {
     rom_data_ = rom->data();
     save_pak_.init(".");
     cart_hub_.activate_for_rom(rom_data_, ".");
+    for (const auto& p : cart_hub_.patches()) {
+        const uint32_t phys = p.vaddr & 0x1FFFFFFFu;
+        if (phys + p.width <= rdram_.size()) {
+            if (p.width == 4) { rdram_[phys] = uint8_t(p.value >> 24); rdram_[phys + 1] = uint8_t(p.value >> 16); rdram_[phys + 2] = uint8_t(p.value >> 8); rdram_[phys + 3] = uint8_t(p.value); }
+            else if (p.width == 2) { rdram_[phys] = uint8_t(p.value >> 8); rdram_[phys + 1] = uint8_t(p.value); }
+            else if (p.width == 1) rdram_[phys] = uint8_t(p.value);
+            log_trace(std::format("[CART_PATCH] {:#010x} <- {:#x} ({}B)", p.vaddr, p.value, p.width));
+        }
+    }
     ovl_hub_.activate_for_cart(cart_hub_.cart_code(), rdram_, ".");
     audio_.hub().activate_for_cart(cart_hub_.cart_code(), 22050u, ".");
     log_trace(std::format("[AUD_HUB] Ready for {} ({} pre-staged wav tracks)", cart_hub_.cart_code(), audio_.hub().staged_count()));
@@ -423,7 +480,8 @@ void RuntimeEnvironment::register_function_table(const std::unordered_map<uint32
     // so if a later level (e.g. Gex 3 Title Island) overwrites 0x80113910..0x80115500 (even with an
     // identical 8-byte function prologue!), call_vaddr executes the live RDRAM overlay instead of stale C++.
     for (const auto& [addr, fn] : func_table_) {
-        if (addr >= 0x80100000u && addr < 0x80800000u) {
+        const bool nbme_boot_overlay_region = (cart_hub_.cart_code() == "NBME" && addr >= 0x80043000u && addr < 0x800B0000u);
+        if (nbme_boot_overlay_region || (addr >= 0x80100000u && addr < 0x80800000u && cart_hub_.cart_code() != "NBME")) {
             const uint64_t sig = hash_code_64b(rdram_.data(), rdram_.size(), addr);
             if (sig != 0) dyn_ovl_sig_[addr] = sig;
         }
@@ -545,13 +603,14 @@ void RuntimeEnvironment::on_mmio_write32(uint32_t phys_addr, uint32_t val) {
                 rendered_fb_ = fb_phys_;
                 ++render_generation_;
                 events_.trigger_event(*this, 4); // OS_EVENT_SP
+                    events_.trigger_event(*this, 9); // OS_EVENT_DP
                 events_.trigger_event(*this, 9); // OS_EVENT_DP
             } else if (type == 2) {
                 if (dl >= 0x80000400u && dl < 0x80800000u && sz >= 8) {
                     audio_.process_audio_alist(rdram_.data(), rdram_.size(), dl, sz);
-                    for (auto& line : audio_.take_diag_logs()) log_trace(line);
-                }
-                events_.trigger_event(*this, 4); // OS_EVENT_SP (Audio task done)
+                                    }
+                events_.trigger_event(*this, 4); // OS_EVENT_SP
+                    events_.trigger_event(*this, 9); // OS_EVENT_DP (Audio task done)
             }
         }
         return;
@@ -560,7 +619,7 @@ void RuntimeEnvironment::on_mmio_write32(uint32_t phys_addr, uint32_t val) {
         if (phys_addr == 0x04500000u) audio_.set_dram_addr(val);
         else if (phys_addr == 0x04500004u) {
             audio_.push_ai_dma(rdram_.data(), rdram_.size(), val & 0x3FFF8u);
-            if (audio_.poll_completed_buffers() > 0) events_.trigger_event(*this, 6);
+            if (audio_.poll_completed_buffers() > 0) { events_.trigger_event(*this, 4); events_.trigger_event(*this, 6); }
         }
         else if (phys_addr == 0x04500008u) audio_.set_control(val);
         else if (phys_addr == 0x04500010u) audio_.set_dacrate(val);
@@ -577,7 +636,7 @@ void RuntimeEnvironment::on_mmio_write32(uint32_t phys_addr, uint32_t val) {
     }
     if (phys_addr == 0x04800000u) { si_dram_addr_ = val & 0x1FFFFFFFu; return; }
     if (phys_addr == 0x04800004u) { process_pif_joybus(si_dram_addr_); events_.trigger_event(*this, 5); return; }
-    if (phys_addr == 0x04800010u) { events_.trigger_event(*this, 5); return; }
+    if (phys_addr == 0x04800010u) { process_pif_joybus(si_dram_addr_); events_.trigger_event(*this, 5); return; }
 
     static uint32_t pi_dram_addr = 0, pi_cart_addr = 0;
     if (phys_addr == 0x04600000u) pi_dram_addr = val & 0x00FFFFFFu;
@@ -593,6 +652,14 @@ void RuntimeEnvironment::pi_dma_read(uint32_t rom_offset, uint32_t rdram_vaddr, 
     if (rom_offset < rom_data_.size() && phys < rdram_.size()) {
         const size_t safe_len = std::min<size_t>({length, rom_data_.size() - rom_offset, rdram_.size() - phys});
         std::memcpy(rdram_.data() + phys, rom_data_.data() + rom_offset, safe_len);
+        if (cart_hub_.cart_code() == "NBME" && rdram_vaddr == 0x802a1ce4u && safe_len >= 0x12000u) {
+            std::memset(rdram_.data() + 0x002a2cf4u, 0, 4);
+            std::memset(rdram_.data() + 0x002b36acu, 0, 8); // clears both 0x802B36AC and 0x802B36B0
+        }
+        if (cart_hub_.cart_code() == "NBME" && phys >= 0x00180000u && phys < 0x001e0000u) {
+            static int wd_ctr = 0;
+            if (wd_ctr++ < 160) log_trace(std::format("[WATCH_DMA] ROM {:#08x} -> RDRAM {:#010x} ({} bytes)", rom_offset, rdram_vaddr, safe_len));
+        }
         dma_log_.push_back(DmaLogEntry{rom_offset, rdram_vaddr, static_cast<uint32_t>(safe_len)});
         if (dma_log_.size() <= 60 || (dma_log_.size() % 50) == 0) {
             log_trace(std::format("[PI_DMA] ROM {:#08x} -> RDRAM {:#010x} ({} bytes)",
@@ -601,8 +668,455 @@ void RuntimeEnvironment::pi_dma_read(uint32_t rom_offset, uint32_t rdram_vaddr, 
     }
 }
 
+struct GameFiberStartParam { RuntimeEnvironment* rt; uint32_t ctx_addr; };
+
+namespace {
+struct NbmeCoroSlot {
+    int id = -1;
+    uint32_t entry = 0;
+    uint32_t stack_top = 0;
+    uint64_t a1 = 0, a2 = 0, a3 = 0;
+    uint32_t prio = 10;
+    int32_t sleep_frames = 0;
+    bool ran_this_frame = false;
+    bool alive = false;
+    bool fiber_finished = false;
+    int stack_idx = -1;
+    void* fiber = nullptr;
+    n64_rt::RuntimeEnvironment* rt = nullptr;
+    uint8_t* rdram = nullptr;
+};
+struct NbmeCoroHub {
+    static constexpr int kStackCount = 96;
+    static constexpr uint32_t kStackTop = 0x807FF000u;
+    static constexpr uint32_t kStackBytes = 0x1000u;
+    std::vector<NbmeCoroSlot> slots;
+    std::vector<int> free_stacks;
+    int current_id = -1;
+    void* host_fiber = nullptr;
+
+    NbmeCoroHub() { reset_stacks(); }
+
+    void reset_stacks() {
+        free_stacks.clear();
+        for (int i = kStackCount - 1; i >= 0; --i) free_stacks.push_back(i);
+    }
+    int alloc_stack() {
+        if (free_stacks.empty()) return -1;
+        const int idx = free_stacks.back();
+        free_stacks.pop_back();
+        return idx;
+    }
+    void free_stack(int idx) {
+        if (idx >= 0) free_stacks.push_back(idx);
+    }
+    uint32_t stack_top_for(int idx) const {
+        return kStackTop - uint32_t(idx) * kStackBytes - 0x10u;
+    }
+
+    void reset() {
+        for (auto& s : slots) {
+            if (s.fiber && s.fiber != GetCurrentFiber()) DeleteFiber(s.fiber);
+        }
+        slots.clear();
+        current_id = -1;
+        reset_stacks();
+    }
+
+    void retire_slot(int idx) {
+        if (idx < 0 || idx >= int(slots.size())) return;
+        auto& s = slots[idx];
+        s.alive = false;
+        void* cur = GetCurrentFiber();
+        if (s.fiber && s.fiber != cur) {
+            DeleteFiber(s.fiber);
+            s.fiber = nullptr;
+        }
+        if (!s.fiber && s.stack_idx >= 0) {
+            free_stack(s.stack_idx);
+            s.stack_idx = -1;
+        }
+    }
+
+    void reap_finished() {
+        void* cur = GetCurrentFiber();
+        for (auto& s : slots) {
+            if (!s.fiber_finished || !s.fiber || s.fiber == cur) continue;
+            if (s.stack_idx >= 0) {
+                free_stack(s.stack_idx);
+                s.stack_idx = -1;
+            }
+            DeleteFiber(s.fiber);
+            s.fiber = nullptr;
+            s.fiber_finished = false;
+        }
+    }
+
+    static NbmeCoroHub& instance() {
+        static NbmeCoroHub h;
+        return h;
+    }
+
+    static void __stdcall fiber_proc(void* param) {
+        auto* slot = static_cast<NbmeCoroSlot*>(param);
+        auto* rt = slot->rt;
+        n64_rt::CpuContext ctx{};
+        ctx.rdram = slot->rdram;
+        const uint32_t sp = slot->stack_top;
+        ctx.r[29] = sext32(sp);
+        ctx.r[4] = slot->a1;
+        ctx.r[5] = slot->a2;
+        ctx.r[6] = slot->a3;
+        ctx.r[7] = 0;
+        rt->call_vaddr(ctx, slot->entry);
+        slot->alive = false;
+        slot->fiber_finished = true;
+        for (;;) SwitchToFiber(NbmeCoroHub::instance().host_fiber);
+    }
+};
+NbmeCoroHub& g_nbme_coro_hub() { return NbmeCoroHub::instance(); }
+
+void nbme_coro_switch_next(n64_rt::RuntimeEnvironment& rt) {
+    auto& hub = g_nbme_coro_hub();
+    int best = -1;
+    uint32_t best_prio = 0xFFFFFFFFu;
+    for (size_t i = 0; i < hub.slots.size(); ++i) {
+        const auto& s = hub.slots[i];
+        if (s.alive && s.sleep_frames <= 0 && !s.ran_this_frame && s.prio < best_prio) {
+            best = int(i);
+            best_prio = s.prio;
+        }
+    }
+    if (best >= 0) {
+        hub.slots[best].ran_this_frame = true;
+        hub.current_id = best;
+        if (!hub.slots[best].fiber) {
+            hub.slots[best].fiber = CreateFiber(0x20000, &NbmeCoroHub::fiber_proc, &hub.slots[best]);
+        }
+        SwitchToFiber(hub.slots[best].fiber);
+        hub.reap_finished();
+    } else {
+        hub.current_id = -1;
+        if (hub.host_fiber && hub.host_fiber != GetCurrentFiber()) {
+            SwitchToFiber(hub.host_fiber);
+        }
+        hub.reap_finished();
+    }
+}
+} // namespace
+
+void RuntimeEnvironment::cooperative_yield() {
+    auto& hub = g_nbme_coro_hub();
+    if (hub.current_id >= 0 && hub.current_id < int(hub.slots.size())) {
+        hub.slots[hub.current_id].sleep_frames = 1;
+        nbme_coro_switch_next(*this);
+        return;
+    }
+    scheduler_.yield_current();
+}
+
+void RuntimeEnvironment::save_game_ctx(CpuContext& ctx, uint32_t ctx_addr) {
+    const uint32_t p = ctx_addr & 0x1FFFFFFFu;
+    auto w = [&](uint32_t off, uint32_t val) {
+        if (p + off + 4u <= rdram_.size()) {
+            const uint32_t be = _byteswap_ulong(val);
+            std::memcpy(rdram_.data() + p + off, &be, 4);
+        }
+    };
+    w(12, uint32_t(ctx.r[31]));
+    w(104, ctx.fcr31);
+    w(8, uint32_t(ctx.r[29]));
+    w(52, uint32_t(ctx.r[30]));
+    w(20, uint32_t(ctx.r[16])); w(24, uint32_t(ctx.r[17])); w(28, uint32_t(ctx.r[18])); w(32, uint32_t(ctx.r[19]));
+    w(36, uint32_t(ctx.r[20])); w(40, uint32_t(ctx.r[21])); w(44, uint32_t(ctx.r[22])); w(48, uint32_t(ctx.r[23]));
+    w(56, ctx.fpr_u32(21)); w(60, ctx.fpr_u32(20)); w(64, ctx.fpr_u32(23)); w(68, ctx.fpr_u32(22));
+    w(72, ctx.fpr_u32(25)); w(76, ctx.fpr_u32(24)); w(80, ctx.fpr_u32(27)); w(84, ctx.fpr_u32(26));
+    w(88, ctx.fpr_u32(29)); w(92, ctx.fpr_u32(28)); w(96, ctx.fpr_u32(31)); w(100, ctx.fpr_u32(30));
+}
+
+void RuntimeEnvironment::load_game_ctx(CpuContext& ctx, uint32_t ctx_addr) {
+    const uint32_t p = ctx_addr & 0x1FFFFFFFu;
+    auto r = [&](uint32_t off) -> uint32_t {
+        if (p + off + 4u > rdram_.size()) return 0;
+        uint32_t be = 0;
+        std::memcpy(&be, rdram_.data() + p + off, 4);
+        return _byteswap_ulong(be);
+    };
+    ctx.r[31] = r(12);
+    ctx.fcr31 = r(104);
+    ctx.cp1_cond = ((ctx.fcr31 >> 23) & 1u) != 0u;
+    ctx.r[29] = r(8);
+    ctx.r[30] = r(52);
+    ctx.r[16] = r(20); ctx.r[17] = r(24); ctx.r[18] = r(28); ctx.r[19] = r(32);
+    ctx.r[20] = r(36); ctx.r[21] = r(40); ctx.r[22] = r(44); ctx.r[23] = r(48);
+    ctx.set_fpr_u32(21, r(56)); ctx.set_fpr_u32(20, r(60)); ctx.set_fpr_u32(23, r(64)); ctx.set_fpr_u32(22, r(68));
+    ctx.set_fpr_u32(25, r(72)); ctx.set_fpr_u32(24, r(76)); ctx.set_fpr_u32(27, r(80)); ctx.set_fpr_u32(26, r(84));
+    ctx.set_fpr_u32(29, r(88)); ctx.set_fpr_u32(28, r(92)); ctx.set_fpr_u32(31, r(96)); ctx.set_fpr_u32(30, r(100));
+}
+
+void RuntimeEnvironment::game_switch_fiber(void* next) {
+    void* cur = GetCurrentFiber();
+    if (cur == next) return;
+    GameFiberState& cs = game_fiber_states_[cur];
+    cs.call_depth = call_depth_;
+    cs.call_stack = call_stack_;
+    cs.in_mainproc_loop = in_mainproc_loop_;
+    if (auto it = game_fiber_states_.find(next); it != game_fiber_states_.end()) {
+        call_depth_ = it->second.call_depth;
+        call_stack_ = it->second.call_stack;
+        in_mainproc_loop_ = it->second.in_mainproc_loop;
+    } else {
+        call_depth_ = 0;
+        call_stack_.clear();
+        in_mainproc_loop_ = false;
+    }
+    SwitchToFiber(next);
+}
+
+void* RuntimeEnvironment::game_get_or_create_fiber(uint32_t ctx_addr) {
+    GameFiberRec& rec = game_thread_fibers_[ctx_addr];
+    if (rec.fiber && rec.alive && rec.started) return rec.fiber;
+    auto* param = new GameFiberStartParam{this, ctx_addr};
+    rec.fiber = CreateFiber(1024 * 1024, &RuntimeEnvironment::game_fiber_entry, param);
+    rec.started = true;
+    rec.alive = true;
+    return rec.fiber;
+}
+
+void RuntimeEnvironment::game_yield_switch(CpuContext& ctx) {
+    save_game_ctx(ctx, 0x802ac368u);
+    void* cur = GetCurrentFiber();
+    game_ctx_owner_[0x802ac368u] = cur;
+    game_last_yield_ = cur;
+    if (!game_sched_fiber_) {
+        game_sched_fiber_ = CreateFiber(1024 * 1024, &RuntimeEnvironment::game_sched_entry, this);
+    }
+    game_switch_fiber(game_sched_fiber_);
+}
+
+void RuntimeEnvironment::game_restore_switch(CpuContext& ctx, uint32_t target_ctx) {
+    void* cur = GetCurrentFiber();
+    void* next = nullptr;
+    if (auto it = game_ctx_owner_.find(target_ctx); it != game_ctx_owner_.end()) {
+        next = it->second;
+    }
+    if (!next) {
+        auto fit = game_thread_fibers_.find(target_ctx);
+        if (fit != game_thread_fibers_.end() && fit->second.fiber && fit->second.alive && fit->second.started) {
+            next = fit->second.fiber;
+        } else {
+            next = game_get_or_create_fiber(target_ctx);
+        }
+    }
+    if (next && next != cur) {
+        game_switch_fiber(next);
+    }
+    ctx.r[2] = 1;
+}
+
+void __stdcall RuntimeEnvironment::game_fiber_entry(void* param) {
+    auto* p = static_cast<GameFiberStartParam*>(param);
+    RuntimeEnvironment* rt = p->rt;
+    const uint32_t ctx_addr = p->ctx_addr;
+    delete p;
+    CpuContext ctx{};
+    ctx.rdram = rt->rdram_.data();
+    rt->load_game_ctx(ctx, ctx_addr);
+    const uint32_t entry = uint32_t(ctx.r[31]);
+    rt->game_current_ctx_addr_ = ctx_addr;
+    rt->call_vaddr(ctx, entry);
+    if (auto it = rt->game_thread_fibers_.find(ctx_addr); it != rt->game_thread_fibers_.end()) {
+        it->second.alive = false;
+        it->second.started = false;
+    }
+    for (;;) rt->game_switch_fiber(rt->game_sched_fiber_);
+}
+
+void RuntimeEnvironment::game_sched_loop() {
+    auto& hub = g_nbme_coro_hub();
+    for (;;) {
+        hub.host_fiber = GetCurrentFiber();
+        nbme_coro_switch_next(*this);
+        if (game_last_yield_ && game_last_yield_ != GetCurrentFiber()) {
+            game_switch_fiber(game_last_yield_);
+        } else {
+            break;
+        }
+    }
+}
+void __stdcall RuntimeEnvironment::game_sched_entry(void* param) {
+    static_cast<RuntimeEnvironment*>(param)->game_sched_loop();
+}
+
 void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
-    if (vaddr == 0 || abort_current_thread_) return;
+    if (vaddr == 0u) {
+        auto& hub = g_nbme_coro_hub();
+        static int null_calls = 0;
+        if (null_calls < 120) {
+            ++null_calls;
+            log_trace(std::format("[NULL_CALL] cart={} r8={} id={} stk=[{}]", cart_hub_.cart_code(), uint32_t(ctx.r[8]), hub.current_id, call_stack_.empty() ? 0u : call_stack_.back()));
+        }
+        if (hub.current_id >= 0 && hub.current_id < int(hub.slots.size())) {
+            log_trace(std::format("[CORO_HUB] ABORT null call in id={} entry={:#010x}", hub.current_id, hub.slots[hub.current_id].entry));
+            hub.slots[hub.current_id].alive = false;
+            nbme_coro_switch_next(*this);
+        }
+        return;
+    }
+    if (abort_current_thread_) return;
+    if (vaddr == 0 && cart_hub_.cart_code() != "NBME") return;
+    struct StackGuard {
+        std::vector<uint32_t>& s;
+        bool pushed = false;
+        StackGuard(std::vector<uint32_t>& v, uint32_t a) : s(v) { if (s.size() < 1024) { s.push_back(a); pushed = true; } }
+        ~StackGuard() { if (pushed && !s.empty()) s.pop_back(); }
+    } stack_guard{call_stack_, vaddr};
+
+    if (cart_hub_.cart_code() == "NBME") {
+        if (vaddr == 0x80298648u) {
+            static uint32_t th_ctr = 0;
+            if (th_ctr++ < 10) log_trace(std::format("[THUNK_ENTRY] v={:#x} r8={}", vaddr, uint32_t(ctx.r[8])));
+        }
+        if (vaddr == 0x802691a8u || vaddr == 0x802686b8u || vaddr == 0x8026910cu || vaddr == 0x80267754u || vaddr == 0x8026b238u || vaddr == 0x8026b584u) {
+            static uint32_t aud_calls = 0;
+            if (aud_calls++ < 40) log_trace(std::format("[AUD_CALL] v={:#010x} r4={:#x} r5={:#x} r6={:#x}", vaddr, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6])));
+        }
+        const auto rd_be32 = [&](uint32_t addr) -> uint32_t {
+            const uint32_t p = addr & 0x1FFFFFFFu;
+            if (p + 4 > rdram_.size()) return 0;
+            return (uint32_t(rdram_[p]) << 24) | (uint32_t(rdram_[p + 1]) << 16) |
+                   (uint32_t(rdram_[p + 2]) << 8) | uint32_t(rdram_[p + 3]);
+        };
+        if (vaddr == 0x80000c7cu) {
+            // Real game scheduler helper at 0x80000c7c (the lifter misclassified it as osRecvMesg).
+            // It uses r16 (s0) as its object pointer and returns 0 when flags&3 != 0, else 1.
+            const uint32_t s0 = uint32_t(ctx.r[16]);
+            const uint32_t flags = rd_be32(s0 + 4u);
+            if ((flags & 3u) != 0u) { ctx.r[2] = 0; return; }
+            uint32_t mq = rd_be32(s0 + 0x50u);
+            if (mq == 0u) {
+                ctx.r[4] = 0x8001B6A4u; ctx.r[5] = 0x8001B6ACu; ctx.r[6] = 441u;
+                call_vaddr(ctx, 0x800018A8u);
+                if (abort_current_thread_) return;
+                mq = rd_be32(s0 + 0x50u);
+            }
+            ctx.r[4] = mq;
+            ctx.r[5] = rd_be32(s0 + 0x54u);
+            ctx.r[6] = 1u;
+            call_vaddr(ctx, 0x80002B00u);
+            if (abort_current_thread_) return;
+            if (rd_be32(s0 + 0x10u) == 1u) {
+                const uint32_t f = rd_be32(s0 + 8u);
+                if ((f & 0x40u) != 0u && (f & 0x20u) != 0u) {
+                    if (rd_be32(0x80019FB8u) != 0u) {
+                        ctx.r[4] = 0u;
+                        call_vaddr(ctx, 0x800025E0u);
+                        if (abort_current_thread_) return;
+                        const uint32_t p = 0x80019FB8u & 0x1FFFFFFFu;
+                        if (p + 4u <= rdram_.size()) { rdram_[p] = 0; rdram_[p+1] = 0; rdram_[p+2] = 0; rdram_[p+3] = 0; }
+                    }
+                    ctx.r[4] = rd_be32(s0 + 0x0Cu);
+                    call_vaddr(ctx, 0x80002D50u);
+                    if (abort_current_thread_) return;
+                }
+            }
+            ctx.r[2] = 1;
+            return;
+        }
+        if (vaddr == 0x80297c10u) {
+            const uint32_t a0 = 0x80000000u | (uint32_t(ctx.r[4]) & 0x1FFFFFFFu);
+            if (!game_on_sched_) {
+                save_game_ctx(ctx, a0);
+                game_ctx_owner_[a0] = GetCurrentFiber();
+            }
+            ctx.r[2] = 0;
+            return;
+        }
+        if (vaddr == 0x80297c7cu) {
+            const uint32_t a0 = 0x80000000u | (uint32_t(ctx.r[4]) & 0x1FFFFFFFu);
+            if (game_on_sched_) {
+                game_resume_ctx_ = a0;
+                return;
+            }
+            game_restore_switch(ctx, a0);
+            return;
+        }
+        if (vaddr == 0x802392f8u && !game_on_sched_) {
+            game_yield_switch(ctx);
+            return;
+        }
+        if (vaddr == 0x8022fde8u) {
+            // NBME pool reset iterates the two active-object lists and calls the pool free routine
+            // for each node. The free routine refuses to run when the active count (0x802A56FC) is 0,
+            // which would leave stale nodes in the list and spin forever. Sync the count to the
+            // actual number of list nodes before running the reset.
+            auto rd_be = [&](uint32_t a) -> uint32_t {
+                const uint32_t p = a & 0x1FFFFFFFu;
+                if (p + 4 > rdram_.size()) return 0;
+                return (uint32_t(rdram_[p]) << 24) | (uint32_t(rdram_[p + 1]) << 16) |
+                       (uint32_t(rdram_[p + 2]) << 8) | uint32_t(rdram_[p + 3]);
+            };
+            auto wr_be = [&](uint32_t a, uint32_t v) {
+                const uint32_t p = a & 0x1FFFFFFFu;
+                if (p + 4 > rdram_.size()) return;
+                rdram_[p] = uint8_t(v >> 24); rdram_[p + 1] = uint8_t(v >> 16);
+                rdram_[p + 2] = uint8_t(v >> 8); rdram_[p + 3] = uint8_t(v);
+            };
+            uint32_t nodes = 0;
+            for (uint32_t base : {0x802a5578u, 0x802a5678u}) {
+                uint32_t h = rd_be(base + 124u);
+                for (int k = 0; k < 200 && h; ++k) {
+                    ++nodes;
+                    const uint32_t nxt = rd_be(h + 124u);
+                    if (nxt == h) break;
+                    h = nxt;
+                }
+            }
+            if (rd_be(0x802a56fcu) < nodes) {
+                log_trace(std::format("[POOL_FIX] reset count {} -> {} (list nodes)", rd_be(0x802a56fcu), nodes));
+                wr_be(0x802a56fcu, nodes);
+            }
+        }
+        if (vaddr == 0x80003a30u) { // osSetTimer(t, countdown, interval, mq, msg)
+            const uint32_t t = uint32_t(ctx.r[4]);
+            const uint64_t countdown = (uint64_t(uint32_t(ctx.r[6])) << 32) | uint64_t(uint32_t(ctx.r[7]));
+            const uint32_t sp = uint32_t(ctx.r[29]);
+            const uint64_t interval = (uint64_t(rd_be32(sp + 16)) << 32) | uint64_t(rd_be32(sp + 20));
+            const uint32_t mq = rd_be32(sp + 24);
+            const uint32_t msg = rd_be32(sp + 28);
+            timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](const OsTimerPending& p) { return p.timer_vaddr == t; }), timers_.end());
+            if (countdown <= 750000ull && interval == 0) {
+                events_.post_mesg_to_queue(rdram_.data(), rdram_.size(), mq, msg);
+            } else {
+                timers_.push_back(OsTimerPending{t, mq, msg, uint64_t(read_cp0_count()) + countdown, interval});
+            }
+            ctx.r[2] = 0;
+            return;
+        }
+        if (vaddr == 0x80292bd0u) {
+            const uint32_t dst = uint32_t(ctx.r[5]);
+            const uint32_t dsize = uint32_t(ctx.r[6]);
+            if (dst == 0x80043000u) {
+                auto& hub = g_nbme_coro_hub();
+                const uint32_t end = dst + std::max<uint32_t>(dsize, 0x100u);
+                for (size_t i = 0; i < hub.slots.size(); ++i) {
+                    auto& old = hub.slots[i];
+                    // Only retire coroutines whose entry point is inside the overlay range being
+                    // overwritten. Coroutines in the main overlay (0x8022xxxx-0x8029xxxx) stay valid.
+                    if (old.alive && old.entry >= dst && old.entry < end) {
+                        hub.retire_slot(int(i));
+                    }
+                }
+            }
+        }
+        if (vaddr == 0x80003b10u) { // osStopTimer(t)
+            const uint32_t t = uint32_t(ctx.r[4]);
+            const auto before = timers_.size();
+            timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](const OsTimerPending& p) { return p.timer_vaddr == t; }), timers_.end());
+            ctx.r[2] = (timers_.size() != before) ? 0 : sext32(0xFFFFFFFFu);
+            return;
+        }
+    }
 
     // Flatten mainproc's state-handler mutual tail recursion (0x80035598 -> handler -> 0x80035598)
     if (vaddr == 0x80035598u && func_table_.contains(0x80035598u)) {
@@ -611,6 +1125,14 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
         auto it = func_table_.find(0x80035598u);
         while (!abort_current_thread_ && it != func_table_.end()) {
             it->second(ctx);
+        if (vaddr == 0x80238a10u) {
+            const uint32_t node = uint32_t(ctx.r[2]);
+            if (node >= 0x80000400u && node < 0x80800000u) {
+                const uint32_t caddr = node + 0x828u;
+                game_get_or_create_fiber(caddr);
+                log_trace(std::format("[CORO_REG] node={:#010x} ctx={:#010x} entry={:#010x}", node, caddr, fast_be32(rdram_.data() + ((node + 12u) & 0x1FFFFFFFu))));
+            }
+        }
         }
         in_mainproc_loop_ = false;
         return;
@@ -622,15 +1144,116 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
     }
     struct DepthGuard { int& d; ~DepthGuard() { --d; } } guard{call_depth_};
 
-    // Route CartridgeHub hooks for non-NX2E cartridges (keeping NX2E's exact switch untouched)
-    if (cart_hub_.cart_code() != "NX2E") {
-        if (const std::string* hook_sym = cart_hub_.lookup(vaddr)) {
-            handle_libultra_hook(ctx, hook_sym->c_str(), vaddr);
+    // Tier 1: Cartridge-Priority Switch (active cartridge overrides base runtime functions)
+    if (const std::string* hook_sym = cart_hub_.lookup(vaddr)) {
+        if (*hook_sym == "FORCE_NATIVE") {
+            if (auto it = func_table_.find(vaddr); it != func_table_.end()) {
+                it->second(ctx);
+        if (vaddr == 0x80238a10u) {
+            const uint32_t node = uint32_t(ctx.r[2]);
+            if (node >= 0x80000400u && node < 0x80800000u) {
+                const uint32_t caddr = node + 0x828u;
+                game_get_or_create_fiber(caddr);
+                log_trace(std::format("[CORO_REG] node={:#010x} ctx={:#010x} entry={:#010x}", node, caddr, fast_be32(rdram_.data() + ((node + 12u) & 0x1FFFFFFFu))));
+            }
+        }
+            } else {
+                interpret_vaddr(ctx, vaddr);
+            }
             return;
         }
+        if (*hook_sym == "NBME_CORO_INIT") {
+            g_nbme_coro_hub().reset();
+            // 0x8023876c is the game's audio/thread subsystem setup (initializes the task queue
+            // pointer at 0x802aac38 and creates the audio consumer thread). Run the real function.
+            if (auto it = func_table_.find(0x8023876cu); it != func_table_.end()) it->second(ctx);
+            else interpret_vaddr(ctx, 0x8023876cu);
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_TICK") {
+            for (auto& s : g_nbme_coro_hub().slots) {
+                s.ran_this_frame = false;
+                if (s.alive && s.sleep_frames > 0) --s.sleep_frames;
+            }
+            // 0x80238100 is the game's thread manager (starts/stops OS threads such as the audio thread).
+            // The staging hook classifies it as NBME_CORO_TICK, so run the real recompiled function too.
+            if (auto it = func_table_.find(0x80238100u); it != func_table_.end()) it->second(ctx);
+            else interpret_vaddr(ctx, 0x80238100u);
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_SPAWN") {
+            auto& hub = g_nbme_coro_hub();
+            const uint32_t entry = uint32_t(ctx.r[4]);
+            const uint32_t sp = uint32_t(ctx.r[29]);
+            const uint32_t prio_p = (sp + 18u) & 0x1FFFFFFFu; const uint32_t prio = (prio_p + 2u <= rdram_.size()) ? ((uint32_t(rdram_[prio_p]) << 8) | uint32_t(rdram_[prio_p + 1u])) : 10u;
+
+            int id = int(hub.slots.size());
+            NbmeCoroSlot slot;
+            slot.id = id;
+            slot.entry = entry;
+            slot.stack_idx = hub.alloc_stack();
+            if (slot.stack_idx >= 0) {
+                slot.stack_top = hub.stack_top_for(slot.stack_idx);
+            } else {
+                slot.stack_top = 0x8079F000u - uint32_t(id % 16) * 0x1000u;
+                log_trace(std::format("[CORO_HUB] WARN stack pool exhausted id={}", id));
+            }
+            slot.a1 = ctx.r[5];
+            slot.a2 = ctx.r[6];
+            slot.a3 = ctx.r[7];
+            slot.prio = prio ? prio : 10u;
+            slot.sleep_frames = 0;
+            slot.alive = true;
+            slot.rt = this;
+            slot.rdram = rdram_.data();
+            hub.slots.push_back(slot);
+            log_trace(std::format("[CORO_HUB] SPAWN id={} entry={:#010x} prio={} a1={:#x}", id, entry, slot.prio, uint32_t(slot.a1)));
+            ctx.r[2] = uint64_t(id);
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_SLEEP" || *hook_sym == "NBME_CORO_YIELD") {
+            auto& hub = g_nbme_coro_hub();
+            const int32_t frames = (*hook_sym == "NBME_CORO_YIELD") ? 1 : std::max<int32_t>(1, int32_t(uint32_t(ctx.r[4])));
+            if (hub.current_id >= 0 && hub.current_id < int(hub.slots.size())) {
+                hub.slots[hub.current_id].sleep_frames = frames;
+            }
+            nbme_coro_switch_next(*this);
+            ctx.r[2] = 0;
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_EXIT") {
+            auto& hub = g_nbme_coro_hub();
+            if (hub.current_id >= 0 && hub.current_id < int(hub.slots.size())) {
+                hub.slots[hub.current_id].alive = false;
+                hub.slots[hub.current_id].fiber_finished = true;
+            }
+            nbme_coro_switch_next(*this);
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_KILL") {
+            auto& hub = g_nbme_coro_hub();
+            const int id = int(uint16_t(ctx.r[4] & 0xFFFFu));
+            if (id >= 0 && id < int(hub.slots.size())) {
+                if (id == hub.current_id) hub.slots[id].alive = false;
+                else hub.retire_slot(id);
+            }
+            ctx.r[2] = 0;
+            return;
+        }
+        if (*hook_sym == "NBME_CORO_ARG") {
+            auto& hub = g_nbme_coro_hub();
+            ctx.r[2] = (hub.current_id >= 0 && hub.current_id < int(hub.slots.size())) ? hub.slots[hub.current_id].a1 : 0;
+            return;
+        }
+        if (*hook_sym == "RETURN_ZERO") { ctx.r[2] = 0; return; }
+        if (*hook_sym == "RETURN_ONE")  { ctx.r[2] = 1; return; }
+        handle_libultra_hook(ctx, hook_sym->c_str(), vaddr);
+        return;
     }
 
-    // Exact OS / Hardware hooks for Gex 64 (NX2E)
+    // Tier 3: Legacy hardcoded switch (isolated to NX2E / NX3E / NBQE so NBME & new ROMs never collide)
+    const std::string& active_cart = cart_hub_.cart_code();
+    if (active_cart == "NX2E" || active_cart == "NX3E" || active_cart == "NBQE")
     switch (vaddr) {
         case 0x80066340u: // osGetCount (mfc0 $v0, $9)
             { { static uint32_t fast_cnt = 0; fast_cnt += 750000u; ctx.r[2] = sext32(read_cp0_count() + fast_cnt); } }
@@ -649,7 +1272,6 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
         case 0x80074590u: // Gex 3 osViSetEvent(mq, msg, retraceCount) -> register OS_EVENT_VI (7)
             events_.register_event(7, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]));
             vi_retrace_count_ = std::max(1u, uint32_t(ctx.r[6]));
-            log_trace(std::format("[OS_VI] osViSetEvent mq={:#010x} msg={:#010x} retraceCount={}", uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), vi_retrace_count_));
             return;
         case 0x80057820u: // osSetEventMesg
             handle_libultra_hook(ctx, "osSetEventMesg", vaddr);
@@ -685,7 +1307,6 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
             return;
         case 0x80058910u: { // osAiSetFrequency
             const uint32_t actual = audio_.set_frequency(uint32_t(ctx.r[4]));
-            log_trace(std::format("[AUDIO_AI] osAiSetFrequency(req={} Hz) -> actual={} Hz", uint32_t(ctx.r[4]), actual));
             ctx.r[2] = sext32(actual);
             return;
         }
@@ -700,8 +1321,6 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
         case 0x80058d78u: { // osContGetReadData
             const uint32_t pad = uint32_t(ctx.r[4]) & 0x1FFFFFFFu;
             uint16_t btns = display_.poll_n64_buttons();
-            if (gfx_task_count_ >= 45 && gfx_task_count_ <= 48) btns |= 0x8000u; // A button edge
-            if (gfx_task_count_ >= 55 && gfx_task_count_ <= 58) btns |= 0x1000u; // START button edge
             if (pad + 6 <= rdram_.size()) {
                 rdram_[pad + 0] = (btns >> 8) & 0xFF;
                 rdram_[pad + 1] = btns & 0xFF;
@@ -724,16 +1343,47 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
     static uint32_t pump_ctr = 0;
     if ((++pump_ctr & 0x3FFFu) == 0) {
         pump_window_events(vaddr);
-        static int hb_c = 0;
-        if ((pump_ctr & 0x3FFFFu) == 0 && ++hb_c <= 25) {
-            uint32_t cur_th = (rdram_.size() >= 0x79574u) ?
-                ((uint32_t(rdram_[0x79570])<<24)|(uint32_t(rdram_[0x79571])<<16)|(uint32_t(rdram_[0x79572])<<8)|rdram_[0x79573]) : 0;
-            log_trace(std::format("[HB_CALL] th={:#010x} vaddr={:#010x} ra={:#010x}", cur_th, vaddr, uint32_t(ctx.r[31])));
+    }
+
+    if (cart_hub_.cart_code() == "NBME") {
+        uint32_t zj_vaddr = vaddr;
+        if (zj_vaddr >= 0x80000400u && zj_vaddr + 8 <= 0x80800000u) {
+            const uint32_t w0 = fast_be32(rdram_.data() + (zj_vaddr & 0x1FFFFFFFu));
+            if (w0 == 0x00000008u) { // jr $zero ZeroJump stub
+                const uint32_t w1 = fast_be32(rdram_.data() + ((zj_vaddr + 4u) & 0x1FFFFFFFu));
+                if (w1 == 0x00004025u) { // or $t0, $zero, $zero (seg 0, fn 0)
+                    ctx.r[8] = 0;
+                } else if ((w1 >> 16) == 0x2408u) { // addiu $t0, $zero, imm
+                    ctx.r[8] = uint16_t(w1 & 0xFFFFu);
+                }
+                zj_vaddr = 0x00000000u;
+            }
         }
+        if (zj_vaddr == 0x00000000u) {
+            const uint32_t t0 = uint32_t(ctx.r[8]);
+            const uint32_t seg = (t0 >> 8) & 0xFFu;
+            const uint32_t fn  = t0 & 0xFFu;
+            const uint32_t seg_ptr = fast_be32(rdram_.data() + 0x0001bfc0u + seg * 4u);
+            if (seg_ptr >= 0x80000400u && seg_ptr < 0x80800000u) {
+                const uint32_t target = fast_be32(rdram_.data() + (seg_ptr & 0x1FFFFFFFu) + fn * 4u);
+                if (target >= 0x80000400u && target < 0x80800000u) {
+                    call_vaddr(ctx, target);
+                    if (target == 0x80238a10u) {
+                        const uint32_t node = uint32_t(ctx.r[2]);
+                        if (node >= 0x80000400u && node < 0x80800000u) {
+                            const uint32_t caddr = node + 0x828u;
+                            game_get_or_create_fiber(caddr);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if (vaddr == 0) return;
     }
 
     if (auto it = func_table_.find(vaddr); it != func_table_.end()) {
-        if (vaddr >= 0x80100000u) {
+        if (vaddr >= 0x80043000u) {
             if (auto sit = dyn_ovl_sig_.find(vaddr); sit != dyn_ovl_sig_.end()) {
                 if (hash_code_64b(rdram_.data(), rdram_.size(), vaddr) != sit->second) {
                     interpret_vaddr(ctx, vaddr);
@@ -742,9 +1392,19 @@ void RuntimeEnvironment::call_vaddr(CpuContext& ctx, uint32_t vaddr) {
             }
         }
         it->second(ctx);
+        if (vaddr == 0x80238a10u) {
+            const uint32_t node = uint32_t(ctx.r[2]);
+            if (node >= 0x80000400u && node < 0x80800000u) {
+                game_get_or_create_fiber(node + 0x828u);
+            }
+        }
         return;
     }
 
+    if (vaddr == 0x8026a8b4u) {
+        interpret_vaddr(ctx, vaddr);
+        return;
+    }
     interpret_vaddr(ctx, vaddr);
 }
 
@@ -767,6 +1427,10 @@ void RuntimeEnvironment::interpret_vaddr(CpuContext& ctx, uint32_t vaddr) {
     };
     const auto wr32 = [&](uint32_t addr, uint32_t val) {
         uint32_t p = addr & 0x1FFFFFFFu;
+        if (p >= 0x2b36a0u && p < 0x2b36c8u) {
+            static int iw_c = 0;
+            if (iw_c++ < 40) log_trace(std::format("[IWATCH] pc={:#010x} addr={:#010x} val={:#010x}", pc, addr, val));
+        }
         if (p + 4 <= rdram_.size()) { const uint32_t be = _byteswap_ulong(val); std::memcpy(rdram_.data() + p, &be, 4); return; }
         if (p >= 0x04000000u && p < 0x05000000u) { on_mmio_write32(p, val); return; }
         if (p >= 0x08000000u && p < 0x08020000u) { save_pak_.sram_write32(p, val); return; }
@@ -783,14 +1447,21 @@ void RuntimeEnvironment::interpret_vaddr(CpuContext& ctx, uint32_t vaddr) {
             next_pump = steps + 0x10000;
             pump_window_events(pc);
             if (steps >= next_hb) {
-                next_hb = steps + 0x1000000;
+                next_hb = steps + 0x100000;
                 static int hb_i = 0;
-                if (++hb_i <= 25) {
+                if (++hb_i <= 120) {
                     log_trace(std::format("[HB_INTERP] entry={:#010x} pc={:#010x} steps={}", vaddr, pc, steps));
                 }
             }
         }
         if (abort_current_thread_) return;
+        if (pc == 0x00000000u && cart_hub_.cart_code() == "NBME") {
+            const uint32_t ret_ra = uint32_t(ctx.r[31]);
+            call_vaddr(ctx, 0x00000000u);
+            if (ret_ra == 0) return;
+            pc = ret_ra;
+            continue;
+        }
         ctx.r[0] = 0;
         const uint32_t raw_word = rd32(pc);
         const auto inst = cached_decode(raw_word, pc);
@@ -861,8 +1532,8 @@ void RuntimeEnvironment::interpret_vaddr(CpuContext& ctx, uint32_t vaddr) {
                 case Op::Lbu:   { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p < rdram_.size()) ctx.r[ins.rt] = rdram_[p]; break; }
                 case Op::Lh:    { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p + 1 < rdram_.size()) ctx.r[ins.rt] = int64_t(int16_t((uint16_t(rdram_[p]) << 8) | rdram_[p + 1])); break; }
                 case Op::Lhu:   { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p + 1 < rdram_.size()) ctx.r[ins.rt] = (uint16_t(rdram_[p]) << 8) | rdram_[p + 1]; break; }
-                case Op::Sb:    { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p < rdram_.size()) rdram_[p] = uint8_t(ctx.r[ins.rt]); break; }
-                case Op::Sh:    { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p + 1 < rdram_.size()) { rdram_[p] = uint8_t(ctx.r[ins.rt] >> 8); rdram_[p + 1] = uint8_t(ctx.r[ins.rt]); } break; }
+                case Op::Sb:    { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p >= 0x2b36a0u && p < 0x2b36c8u) { static int ivs_c = 0; if (ivs_c++ < 40) log_trace(std::format("[IWATCH_B] pc={:#010x} p={:#010x} v={:#x}", pc, p, uint32_t(ctx.r[ins.rt]) & 0xFFu)); } if (p < rdram_.size()) rdram_[p] = uint8_t(ctx.r[ins.rt]); break; }
+                case Op::Sh:    { uint32_t p = (uint32_t(ctx.r[ins.rs]) + ins.imm) & 0x1FFFFFFFu; if (p >= 0x2b36a0u && p < 0x2b36c8u) { static int ivs_c = 0; if (ivs_c++ < 40) log_trace(std::format("[IWATCH_H] pc={:#010x} p={:#010x} v={:#x}", pc, p, uint32_t(ctx.r[ins.rt]) & 0xFFFFu)); } if (p + 1 < rdram_.size()) { rdram_[p] = uint8_t(ctx.r[ins.rt] >> 8); rdram_[p + 1] = uint8_t(ctx.r[ins.rt]); } break; }
                 case Op::Lwl:   { uint32_t a = uint32_t(ctx.r[ins.rs]) + ins.imm; uint32_t w = rd32(a & ~3u); uint32_t s = (a & 3u) * 8u; uint32_t m = 0xFFFFFFFFu << s; ctx.r[ins.rt] = sext32((uint32_t(ctx.r[ins.rt]) & ~m) | (w << s)); break; }
                 case Op::Lwr:   { uint32_t a = uint32_t(ctx.r[ins.rs]) + ins.imm; uint32_t w = rd32(a & ~3u); uint32_t s = (3u - (a & 3u)) * 8u; uint32_t m = 0xFFFFFFFFu >> s; ctx.r[ins.rt] = sext32((uint32_t(ctx.r[ins.rt]) & ~m) | (w >> s)); break; }
                 case Op::Swl:   { uint32_t a = uint32_t(ctx.r[ins.rs]) + ins.imm; uint32_t w = rd32(a & ~3u); uint32_t s = (a & 3u) * 8u; uint32_t m = 0xFFFFFFFFu >> s; wr32(a & ~3u, (w & ~m) | (uint32_t(ctx.r[ins.rt]) >> s)); break; }
@@ -988,7 +1659,17 @@ void RuntimeEnvironment::interpret_vaddr(CpuContext& ctx, uint32_t vaddr) {
 
 void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbol_name, uint32_t vaddr) {
     std::string_view sym = symbol_name ? symbol_name : "";
-    // For NX3E, ONLY trust verified CartridgeHub hooks — all other static os* stubs in boot_segment_00.cpp
+    {
+        static int hl = 0;
+        if (cart_hub_.cart_code() == "NBME" && (vaddr == 0x80005b24u || vaddr == 0x80005a60u)) {
+            static int hq = 0;
+            if (hq++ < 6) log_trace(std::format("[HOOK_Q] sym={} vaddr={:#010x}", std::string(sym), vaddr));
+        }
+        if (cart_hub_.cart_code() == "NBME" && hl++ < 400) {
+            log_trace(std::format("[HOOK] sym={} vaddr={:#010x}", std::string(sym), vaddr));
+        }
+    }
+    // For NX3E, ONLY trust verified CartridgeHub hooks Ã¯Â¿Â½ all other static os* stubs in boot_segment_00.cpp
     // are false-positive signature matches (e.g. 0x800341a8) and must execute their authentic MIPS code!
     if (cart_hub_.cart_code() == "NX3E" && cart_hub_.lookup(vaddr) == nullptr) {
         interpret_vaddr(ctx, vaddr);
@@ -1012,38 +1693,123 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
         };
 
         if (sym == "osCreateThread") vaddr = 0x800571c0u;
+        else if (cart_hub_.cart_code() != "NBME" && sym == "osRecvMesg") vaddr = 0x800575c0u;
+        else if (cart_hub_.cart_code() != "NBME" && (sym == "osSendMesg" || sym == "osJamMesg")) vaddr = 0x800576f0u;
         else if (sym == "osStartThread") vaddr = 0x80057950u;
-        else if (sym == "osSetThreadPri") vaddr = 0x80057880u;
-        else if (sym == "osSetEventMesg") vaddr = 0x80057820u;
-        else if (sym == "osRecvMesg") vaddr = 0x800575c0u;
-        else if (sym == "osSendMesg") vaddr = 0x800576f0u;
-        else if (sym == "osCreateMesgQueue") {
-            const uint32_t mq = uint32_t(ctx.r[4]) & 0x1FFFFFFFu;
-            if (mq + 0x18 <= rdram_.size()) {
-                wr32_h(mq + 0x00, 0);
-                wr32_h(mq + 0x04, 0);
-                wr32_h(mq + 0x08, 0);
-                wr32_h(mq + 0x0C, 0);
-                wr32_h(mq + 0x10, uint32_t(ctx.r[6]));
-                wr32_h(mq + 0x14, uint32_t(ctx.r[5]));
+        else if (sym == "osSetThreadPri") {
+            const uint32_t th = uint32_t(ctx.r[4]) & 0x1FFFFFFFu;
+            const int32_t prio = int32_t(uint32_t(ctx.r[5]));
+            // Never let a garbage value drop a thread to prio <= 0 or overflow the OS priority range.
+            if (prio >= 1 && prio <= 255) {
+                const uint32_t th_vaddr = (th >= 0x400u && th < rdram_.size()) ? (0x80000000u | th) : 0u;
+                scheduler_.set_thread_priority(th_vaddr, prio);
+                if (th >= 0x400u && th + 8u <= rdram_.size()) {
+                    wr32_h(th + 4u, uint32_t(prio));
+                }
             }
             return;
         }
+        else if (sym == "osGetThreadPri") {
+            const uint32_t th = uint32_t(ctx.r[4]);
+            int32_t prio = current_thread_prio_;
+            if (scheduler_.active_thread_) prio = scheduler_.active_thread_->priority;
+            if (th != 0) {
+                const uint32_t th_phys = th & 0x1FFFFFFFu;
+                bool found = false;
+                for (const auto& t : scheduler_.threads()) {
+                    if (t.os_thread_vaddr == th) { prio = t.priority; found = true; break; }
+                }
+                if (!found) {
+                    prio = (th_phys + 8u <= rdram_.size()) ? int32_t(rd32_h(th_phys + 4u)) : 0;
+                }
+            }
+            ctx.r[2] = sext32(uint32_t(prio));
+            return;
+        }
+        else if (cart_hub_.cart_code() == "NBME" && sym == "osSetEventMesg") {
+            msg_hub_.set_event_mesg(events_, scheduler_, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+            return;
+        }
+        else if (cart_hub_.cart_code() == "NBME" && sym == "osRecvMesg") {
+            const int32_t rc = msg_hub_.recv_mesg(*this, rdram_.data(), rdram_.size(), scheduler_, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+            ctx.r[2] = sext32(uint32_t(rc));
+            return;
+        }
+        else if (cart_hub_.cart_code() == "NBME" && (sym == "osSendMesg" || sym == "osJamMesg")) {
+            static int smd = 0;
+            const uint32_t mqp = uint32_t(ctx.r[4]) & 0x1FFFFFFFu;
+            if (smd < 120 && mqp >= 0x002ad000u && mqp < 0x002b2000u) {
+                ++smd;
+                const uint32_t mp = uint32_t(ctx.r[5]) & 0x1FFFFFFFu;
+                log_trace(std::format("[MSG_SND] mq={:#010x} msg={:#010x} flag={:#x} m0={:#010x} m4={:#010x}", 0x80000000u | mqp, uint32_t(ctx.r[5]), uint32_t(ctx.r[6]), rd32_h(mp), rd32_h(mp + 4)));
+            }
+            const bool is_jam = (sym == "osJamMesg");
+            const int32_t rc = msg_hub_.send_mesg(*this, rdram_.data(), rdram_.size(), scheduler_, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]), is_jam);
+            ctx.r[2] = sext32(uint32_t(rc));
+            return;
+        }
+        else if (cart_hub_.cart_code() == "NBME" && sym == "osCreateMesgQueue") {
+            msg_hub_.create_queue(rdram_.data(), rdram_.size(), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+            return;
+        }
         else if (sym == "osPiStartDma" || sym == "osEPiStartDma") vaddr = 0x8005c0b0u;
+        else if (sym == "osPiRawStartDma") {
+            const uint32_t dir = uint32_t(ctx.r[4]);
+            const uint32_t dev_addr = uint32_t(ctx.r[5]) & 0x0FFFFFFFu;
+            const uint32_t dram_addr = uint32_t(ctx.r[6]);
+            const uint32_t nbytes = uint32_t(ctx.r[7]);
+            if (dir == 0 && dram_addr >= 0x80000400u && dram_addr < 0x80800000u && nbytes > 0) {
+                pi_dma_read(dev_addr, dram_addr, nbytes);
+            }
+            events_.trigger_event(*this, 8); // OS_EVENT_PI
+            ctx.r[2] = 0;
+            return;
+        }
         else if (sym == "osSetTimer") vaddr = 0x8005e530u;
         else if (sym == "osStopTimer") { ctx.r[2] = 0; return; }
+        else if (sym == "osViSetEvent") {
+            events_.register_event(7, uint32_t(ctx.r[4]), uint32_t(ctx.r[5]));
+            vi_retrace_count_ = std::max(1u, uint32_t(ctx.r[6]));
+            return;
+        }
         else if (sym == "osGetCount") { static uint32_t c = 0; c += 750000u; ctx.r[2] = sext32(read_cp0_count() + c); return; }
         else if (sym == "__osSiRawStartDma") vaddr = 0x80062bc0u;
         else if (sym == "osAiGetLength") { ctx.r[2] = sext32(audio_.get_remaining_bytes()); return; }
         else if (sym == "osAiSetFrequency") {
             const uint32_t actual = audio_.set_frequency(uint32_t(ctx.r[4]));
-            log_trace(std::format("[AUDIO_AI] osAiSetFrequency(req={} Hz) -> actual={} Hz", uint32_t(ctx.r[4]), actual));
             ctx.r[2] = sext32(actual);
+            return;
+        }
+        else if (sym == "osEepromProbe") {
+            ctx.r[2] = 1; // EEPROM_TYPE_4K
+            return;
+        }
+        else if (sym == "osEepromLongRead" || sym == "osEepromLongWrite") {
+            static std::array<uint8_t, 2048> eep_buf{};
+            static bool eep_loaded = false;
+            if (!eep_loaded) {
+                eep_loaded = true;
+                std::ifstream in("NBME.eep", std::ios::binary);
+                if (in.is_open()) in.read(reinterpret_cast<char*>(eep_buf.data()), eep_buf.size());
+            }
+            const uint32_t offset = (uint32_t(ctx.r[5]) & 0xFFu) * 8u;
+            const uint32_t raddr = uint32_t(ctx.r[6]) & 0x1FFFFFFFu;
+            const uint32_t len = uint32_t(ctx.r[7]);
+            if (offset + len <= eep_buf.size() && raddr + len <= rdram_.size()) {
+                if (sym == "osEepromLongRead") {
+                    std::memcpy(rdram_.data() + raddr, eep_buf.data() + offset, len);
+                } else {
+                    std::memcpy(eep_buf.data() + offset, rdram_.data() + raddr, len);
+                    std::ofstream out("NBME.eep", std::ios::binary | std::ios::trunc);
+                    if (out.is_open()) out.write(reinterpret_cast<const char*>(eep_buf.data()), eep_buf.size());
+                }
+            }
+            ctx.r[2] = 0;
             return;
         }
         else if (sym == "osAiSetNextBuffer") {
             const int32_t rc = audio_.enqueue_next_buffer(rdram_.data(), rdram_.size(), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]));
-            if (audio_.poll_completed_buffers() > 0) events_.trigger_event(*this, 6);
+            if (audio_.poll_completed_buffers() > 0) { events_.trigger_event(*this, 4); events_.trigger_event(*this, 6); }
             ctx.r[2] = sext32(uint32_t(rc));
             return;
         }
@@ -1080,7 +1846,8 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
         }
         else if (sym == "osContGetReadData") {
             const uint32_t pad = uint32_t(ctx.r[4]) & 0x1FFFFFFFu;
-            const uint16_t btns = display_.poll_n64_buttons();
+            uint16_t btns = display_.poll_n64_buttons();
+
             if (pad + 24 <= rdram_.size()) {
                 rdram_[pad + 0] = (btns >> 8) & 0xFF;
                 rdram_[pad + 1] = btns & 0xFF;
@@ -1107,6 +1874,15 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
                 const uint32_t dl_ptr    = rd32_h(tp + 0x30);
                 const uint32_t dl_size   = rd32_h(tp + 0x34);
                 if (task_type == 1 && dl_ptr >= 0x80000400u && dl_ptr < 0x80800000u) {
+                    uint32_t task_fb = fb_phys_;
+                    const uint32_t hint_fb = rd32_h(tp + 0x44u);
+                    if (hint_fb >= 0x80000400u && hint_fb < 0x80800000u) {
+                        task_fb = hint_fb & 0x1FFFFFFFu;
+                    } else if (cart_hub_.cart_code() == "NBME") {
+                        const uint32_t active_fb = rd32_h(0x002a538cu) & 0x1FFFFFFFu;
+                        if (active_fb >= 0x400u && active_fb + 0x100u <= rdram_.size()) task_fb = active_fb;
+                    }
+                    fb_phys_ = task_fb;
                     ++gfx_task_count_;
                     if (gfx_task_count_ <= 30 || (gfx_task_count_ % 60) == 0) {
                         log_trace(std::format("[GFX_TASK] #{} (osSpTaskStartGo) DL @ {:#010x} (size {} bytes) fb={:#010x}",
@@ -1119,10 +1895,17 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
                     ++render_generation_;
                     events_.trigger_event(*this, 4); // OS_EVENT_SP
                     events_.trigger_event(*this, 9); // OS_EVENT_DP
+                    events_.trigger_event(*this, 9); // OS_EVENT_DP
                 } else if (task_type == 2 && dl_ptr >= 0x80000400u && dl_ptr < 0x80800000u && dl_size >= 8) {
+                    static int atl = 0;
+                    if (atl++ < 6) {
+                        std::string tw;
+                        for (uint32_t o = 0; o < 0x60; o += 4) tw += std::format("+{:02x}={:#010x} ", o, rd32_h(tp + o));
+                        log_trace(std::format("[AUD_HOOK] tp={:#010x} dl={:#010x} size={} {}", tp, dl_ptr, dl_size, tw));
+                    }
                     audio_.process_audio_alist(rdram_.data(), rdram_.size(), dl_ptr, dl_size);
-                    for (auto& line : audio_.take_diag_logs()) log_trace(line);
-                    events_.trigger_event(*this, 4); // OS_EVENT_SP
+                                        events_.trigger_event(*this, 4); // OS_EVENT_SP
+                    events_.trigger_event(*this, 9); // OS_EVENT_DP
                 }
             }
             return;
@@ -1175,7 +1958,9 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
             prio = int32_t(rd32(sp_phys + 4));
         }
         if (th >= 0x80000400u && th < 0x80800000u && entry >= 0x80000400u && entry < 0x80800000u) {
-            scheduler_.register_thread(th, entry, arg, stk, prio);
+            // libultra osCreateThread sets the initial thread sp to stack - 16 (o32 argument save area).
+            const uint32_t entry_sp = (stk >= 0x10u) ? (stk - 0x10u) : stk;
+            scheduler_.register_thread(th, entry, arg, entry_sp, prio);
             const uint32_t th_phys = th & 0x1FFFFFFFu;
             if (th_phys + 0x20 <= rdram_.size()) {
                 wr32(th_phys + 0x04, uint32_t(prio));
@@ -1183,7 +1968,7 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
                 rdram_[th_phys + 0x11] = 1; // OS_STATE_STOPPED
                 wr32(th_phys + 0x14, id);
             }
-            log_trace(std::format("[OS_THREAD] Created thread {:#010x} -> entry {:#010x} (prio {})", th, entry, prio));
+            log_trace(std::format("[OS_THREAD] Created thread {:#010x} -> entry {:#010x} (prio {} stack={:#010x} sp_phys={:#010x} rawsp={:#010x})", th, entry, prio, stk, sp_phys, uint32_t(ctx.r[29])));
         }
         return;
     }
@@ -1204,7 +1989,7 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
     if (vaddr == 0x80057880u) { // osSetThreadPri
         const uint32_t th = uint32_t(ctx.r[4]);
         const int32_t prio = int32_t(uint32_t(ctx.r[5]));
-        scheduler_.set_thread_priority(th, prio);
+        if (prio >= 1 && prio <= 255) scheduler_.set_thread_priority(th, prio);
         if (th >= 0x80000400u && th < 0x80800000u) {
             wr32((th & 0x1FFFFFFFu) + 0x04u, uint32_t(prio));
         }
@@ -1234,6 +2019,14 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
             const uint32_t dram_addr = rd32(sp_phys + 16);
             const uint32_t nbytes = rd32(sp_phys + 20);
             const uint32_t mq = rd32(sp_phys + 24);
+            static int pi_logs = 0;
+            if (pi_logs++ < 60) {
+                std::string pi_stk;
+                if (nbytes > 65536 || nbytes <= 16) {
+                    for (size_t i = (call_stack_.size() > 10 ? call_stack_.size() - 10 : 0); i < call_stack_.size(); ++i) pi_stk += std::format("{:#010x} ", call_stack_[i]);
+                }
+                log_trace(std::format("[PI_ARGS] mb={:#010x} pri={} dir={} dev={:#010x} dram={:#010x} nbytes={} mq={:#010x} callers=[{}]", mb, uint32_t(ctx.r[5]), dir, dev_addr, dram_addr, nbytes, mq, pi_stk));
+            }
             if (dir == 0 && dram_addr >= 0x80000400u && dram_addr < 0x80800000u && nbytes > 0) {
                 pi_dma_read(dev_addr, dram_addr, nbytes);
             }
@@ -1450,7 +2243,33 @@ void RuntimeEnvironment::handle_libultra_hook(CpuContext& ctx, const char* symbo
 
     // All other invoke_libultra_hook sites in boot_segment_00.cpp are false-positive static matches;
     // execute their authentic MIPS instructions directly from RDRAM!
+    {
+        static int hi_logs = 0;
+        if (cart_hub_.cart_code() == "NBME" && ++hi_logs <= 200) {
+            log_trace(std::format("[HOOK_INTERP] sym={} vaddr={:#010x}", std::string(sym), vaddr));
+        }
+    }
     interpret_vaddr(ctx, vaddr);
+}
+
+void RuntimeEnvironment::process_timers() {
+    if (timers_.empty()) return;
+    const uint64_t now = uint64_t(read_cp0_count());
+    for (size_t i = 0; i < timers_.size(); ) {
+        if (now >= timers_[i].deadline) {
+            const auto t = timers_[i];
+            const bool posted = events_.post_mesg_to_queue(rdram_.data(), rdram_.size(), t.mq, t.msg);
+            log_trace(std::format("[OS_TIMER] fire t={:#010x} mq={:#010x} msg={:#010x} posted={}", t.timer_vaddr, t.mq, t.msg, posted));
+            if (t.interval != 0) {
+                timers_[i].deadline = now + t.interval;
+                ++i;
+            } else {
+                timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        } else {
+            ++i;
+        }
+    }
 }
 
 void RuntimeEnvironment::boot_and_run_entry() {
@@ -1484,25 +2303,66 @@ void RuntimeEnvironment::flush_pending_audio() {
     for (const auto& t : tasks) {
         if (t.dl_ptr >= 0x80000400u && t.dl_ptr < 0x80800000u && t.dl_size >= 8) {
             audio_.process_audio_alist(rdram_.data(), rdram_.size(), t.dl_ptr, t.dl_size);
-            for (auto& line : audio_.take_diag_logs()) log_trace(line);
-            if (audio_.audio_task_count() <= 5 || (audio_.audio_task_count() % 300) == 0) {
-                log_trace(std::format("[AUD_TASK] #{} AcmdList @ {:#010x} ({} bytes) rate={} Hz",
-                                      audio_.audio_task_count(), t.dl_ptr, t.dl_size, audio_.sample_rate()));
-            }
-        }
+                    }
         if (t.done_mq >= 0x80000400u && t.done_mq < 0x80800000u) {
             events_.post_mesg_to_queue(rdram_.data(), rdram_.size(), t.done_mq, t.done_msg);
         }
     }
 }
 
+static std::atomic<uint64_t> g_frame_loop_ticks{0};
 void RuntimeEnvironment::run_frame_loop() {
+    // Watchdog: if the main thread stops making tick progress inside a fiber, dump the call stack.
+    static std::once_flag wd_once;
+    std::call_once(wd_once, [this]() {
+        std::thread([this]() {
+            uint64_t last = 0;
+            int same = 0;
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                const uint64_t now = g_frame_loop_ticks.load(std::memory_order_relaxed);
+                if (now == last) { ++same; } else { same = 0; last = now; }
+                if (same == 6) {
+                    const size_t n = call_stack_.size();
+                    std::string stk;
+                    const size_t from = n > 48 ? n - 48 : 0;
+                    for (size_t i = from; i < n; ++i) stk += std::format("{:#010x} ", call_stack_[i]);
+                    auto& hub = g_nbme_coro_hub();
+                    std::string alive;
+                    for (size_t i = 0; i < hub.slots.size(); ++i) {
+                        const auto& s = hub.slots[i];
+                        if (s.alive) alive += std::format("id={} entry={:#010x} prio={} sleep={} fiber={} ran={} ", s.id, s.entry, s.prio, s.sleep_frames, s.fiber ? 1 : 0, s.ran_this_frame ? 1 : 0);
+                    }
+                    log_trace(std::format("[HANG_WATCHDOG] stalled 3s ticks={} cur_coro={} depth={} tail=[{}] alive=[{}]", now, hub.current_id, n, stk, alive));
+                    std::ofstream hf("hang_diag.log", std::ios::app);
+                    if (hf) {
+                        hf << std::format("stalled ticks={} cur_coro={} depth={} tail=[{}]\n", now, hub.current_id, n, stk);
+                        auto rd = [&](uint32_t a) -> uint32_t { const uint32_t p = a & 0x1FFFFFFFu; if (p + 4 > rdram_.size()) return 0; return (uint32_t(rdram_[p]) << 24) | (uint32_t(rdram_[p+1]) << 16) | (uint32_t(rdram_[p+2]) << 8) | rdram_[p+3]; };
+                        hf << std::format("globals: cnt={:#x} ({}) nodeC_68={:#x} nodeC_40={:#x} nodeC_next={:#x} nodeC_prev={:#x}\n", rd(0x802a56fc), rd(0x802a56fc), rd(0x802a56fc+68), rd(0x802a56fc+40), rd(0x802a56fc+124), rd(0x802a56fc+120));
+                        for (uint32_t base : {0x802a5578u, 0x802a5678u}) {
+                            std::string chain;
+                            uint32_t h = rd(base + 124);
+                            for (int k = 0; k < 12 && h; ++k) {
+                                chain += std::format("{:#010x}(prev={:#010x},next={:#010x},f40={:#x},f68={:#x},f72={:#x}) ", h, rd(h+120), rd(h+124), rd(h+40), rd(h+68), rd(h+72));
+                                h = rd(h + 124);
+                            }
+                            hf << std::format("list {:#010x}: [{}]\n", base, chain);
+                        }
+                    }
+                } else if (same > 6 && (same % 10) == 0) {
+                    const size_t n = call_stack_.size();
+                    std::string stk;
+                    const size_t from = n > 48 ? n - 48 : 0;
+                    for (size_t i = from; i < n; ++i) stk += std::format("{:#010x} ", call_stack_[i]);
+                    log_trace(std::format("[HANG_WATCHDOG] still stalled ticks={} depth={} tail=[{}]", now, n, stk));
+                }
+            }
+        }).detach();
+    });
     uint32_t frame_counter = 0;
     constexpr auto kNtscFramePeriod = std::chrono::microseconds(16683);
     constexpr auto kSpinMargin = std::chrono::microseconds(1500);
     auto next_tick_time = std::chrono::steady_clock::now();
-    const auto loop_start = next_tick_time;
-    double max_dispatch_ms = 0.0;
 
     while (display_.pump_events()) {
         process_display_hotkeys();
@@ -1522,7 +2382,10 @@ void RuntimeEnvironment::run_frame_loop() {
         // Advance VI + audio scheduling from real wall-clock elapsed ticks.
         // Slow frames/loads leave ticks due; catch up immediately instead of stretching 60Hz audio/VI.
         int ticks_this_loop = 0;
-        while (ticks_this_loop < 16 && next_tick_time <= now) {
+        if (now - next_tick_time > kNtscFramePeriod * 2) {
+            next_tick_time = now;
+        }
+        while (ticks_this_loop < 1 && next_tick_time <= now) {
             next_tick_time += kNtscFramePeriod;
             ++ticks_this_loop;
 
@@ -1534,25 +2397,40 @@ void RuntimeEnvironment::run_frame_loop() {
             if (++vi_retrace_accum_ >= vi_retrace_count_) {
                 vi_retrace_accum_ = 0;
                 events_.trigger_event(*this, 7);
+                // Submit the active F3DEX1 list, swap the active color framebuffer and
+                // replenish NBME's double-buffer free-token queues every VI retrace.
+                if (cart_hub_.cart_code() == "NBME") {
+                    msg_hub_.on_vi_frame(*this, rdram_.data(), rdram_.size(), scheduler_);
+                }
             }
 
+            process_timers();
+            g_frame_loop_ticks.fetch_add(1, std::memory_order_relaxed);
             // Dispatch all runnable N64 fibers (VI Mgr -> OSSched -> mainproc -> 60Hz 3D loop -> asset loader)
-            const auto tick_start = std::chrono::steady_clock::now();
             scheduler_.dispatch_next(*this, cpu_);
             flush_pending_gfx();
-            const double tick_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tick_start).count();
-            if (tick_ms > max_dispatch_ms) max_dispatch_ms = tick_ms;
-            if (frame_counter < 10) {
-                log_trace(std::format("[HB_FRAME] frame={} gfx_tasks={} dmas={}", frame_counter, gfx_task_count_, dma_log_.size()));
+            {
+                static bool al_scanned = false;
+                if (!al_scanned && gfx_task_count_ >= 700) {
+                    al_scanned = true;
+                    std::ofstream dump("alist_ram.bin", std::ios::binary | std::ios::trunc);
+                    if (dump) dump.write(reinterpret_cast<const char*>(rdram_.data() + 0x001a0000), 0x20000);
+                    std::ofstream scan("alist_scan.log", std::ios::trunc);
+                    auto rdbe = [&](uint32_t p) -> uint32_t { return (uint32_t(rdram_[p]) << 24) | (uint32_t(rdram_[p+1]) << 16) | (uint32_t(rdram_[p+2]) << 8) | uint32_t(rdram_[p+3]); };
+                    int hits = 0;
+                    for (uint32_t p = 0x001a0000; p + 8 <= 0x001c0000 && hits < 80; p += 4) {
+                        const uint32_t w = rdbe(p);
+                        const uint32_t op = (w >> 24) & 0x7F;
+                        if ((op == 0x09 || op == 0x01 || op == 0x03) && rdbe(p + 4) == 0) {
+                            ++hits;
+                            scan << std::format("addr={:#010x} w0={:#010x} w1=0\n", 0x80000000u | p, w);
+                        }
+                    }
+                    scan << "gfx#=" << gfx_task_count_ << " hits=" << hits << "\n";
+                }
             }
             if ((++frame_counter % 15) == 0) {
                 write_telemetry_js(frame_counter, display_.poll_n64_buttons(), display_.poll_stick_x(), display_.poll_stick_y());
-            }
-            if ((frame_counter % 300) == 0) {
-                const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
-                log_trace(std::format("[PACING] frames={} elapsed={:.3f}s fps={:.2f} max_dispatch_ms={:.2f} audio_tasks={}",
-                    frame_counter, elapsed, elapsed > 0.0 ? double(frame_counter) / elapsed : 0.0, max_dispatch_ms, audio_.audio_task_count()));
-                max_dispatch_ms = 0.0;
             }
             now = std::chrono::steady_clock::now();
         }
@@ -1572,7 +2450,22 @@ void invoke_libultra_hook(CpuContext& ctx, const char* symbol_name, uint32_t vad
     global_runtime().handle_libultra_hook(ctx, symbol_name, vaddr);
 }
 
+void watch_mem_write(uint32_t phys, uint32_t vaddr, uint32_t val, uint32_t width) {
+    auto& rt = global_runtime();
+    std::string stk;
+    const auto& cs = rt.call_stack_;
+    for (size_t i = (cs.size() > 8 ? cs.size() - 8 : 0); i < cs.size(); ++i) stk += std::format("{:#010x} ", cs[i]);
+    rt.log_trace(std::format("[WATCH_W] phys={:#08x} vaddr={:#010x} val={:#010x} w={} stk=[{}]", phys, vaddr, val, width, stk));
+}
+
 } // namespace n64_rt
+
+
+
+
+
+
+
 
 
 

@@ -12,6 +12,7 @@
 
 #include "n64_runtime/f3dex2_renderer.hpp"
 #include "n64_runtime/n64_audio.hpp"
+#include "n64_runtime/message_hub.hpp"
 #include "n64_runtime/os_events.hpp"
 #include "n64_runtime/os_scheduler.hpp"
 #include "n64_runtime/save_pak.hpp"
@@ -141,6 +142,8 @@ public:
     std::vector<std::string> trace_log_;
     void log_trace(std::string msg);
     bool abort_current_thread_ = false;
+    bool trace_calls_ = false;
+    bool post380_ = false;
 
     int swap_call_depth(int next_depth) noexcept {
         int prev = call_depth_;
@@ -154,6 +157,11 @@ public:
     }
     void set_current_thread_prio(int prio) noexcept { current_thread_prio_ = prio; }
     void yield_from_finished_fiber() { scheduler_.yield_current(); }
+    void cooperative_yield();
+    std::vector<uint32_t> call_stack_;
+    struct OsTimerPending { uint32_t timer_vaddr = 0; uint32_t mq = 0; uint32_t msg = 0; uint64_t deadline = 0; uint64_t interval = 0; };
+    std::vector<OsTimerPending> timers_;
+    void process_timers();
 
     SavePakSystem& save_pak() { return save_pak_; }
     void pump_window_events(uint32_t vaddr = 0) {
@@ -190,6 +198,7 @@ private:
 
     OsScheduler scheduler_;
     OsEventManager events_;
+    MessageHub msg_hub_;
     Win32Display display_{640, 480};
     F3dex2Renderer renderer_;
     N64AudioSystem audio_;
@@ -217,6 +226,27 @@ private:
     std::string base_window_title_;
     CartridgeHub cart_hub_;
     OverlayHub ovl_hub_;
+
+    // Cooperative game-side thread context switching (NBME) emulated with fibers.
+    struct GameFiberRec { void* fiber = nullptr; bool started = false; bool alive = true; };
+    std::unordered_map<uint32_t, GameFiberRec> game_thread_fibers_;
+    std::unordered_map<uint32_t, void*> game_ctx_owner_;
+    void* game_sched_fiber_ = nullptr;
+    void* game_last_yield_ = nullptr;
+    uint32_t game_resume_ctx_ = 0;
+    bool game_on_sched_ = false;
+    uint32_t game_current_ctx_addr_ = 0;
+    struct GameFiberState { int call_depth = 0; std::vector<uint32_t> call_stack; bool in_mainproc_loop = false; };
+    std::unordered_map<void*, GameFiberState> game_fiber_states_;
+    void game_switch_fiber(void* next);
+    void save_game_ctx(CpuContext& ctx, uint32_t ctx_addr);
+    void load_game_ctx(CpuContext& ctx, uint32_t ctx_addr);
+    void game_yield_switch(CpuContext& ctx);
+    void game_restore_switch(CpuContext& ctx, uint32_t target_ctx);
+    void* game_get_or_create_fiber(uint32_t ctx_addr);
+    void game_sched_loop();
+    static void __stdcall game_fiber_entry(void* param);
+    static void __stdcall game_sched_entry(void* param);
 };
 
 RuntimeEnvironment& global_runtime();

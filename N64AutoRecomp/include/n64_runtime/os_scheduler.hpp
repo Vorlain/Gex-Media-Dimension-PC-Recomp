@@ -18,6 +18,7 @@ struct ManagedThread {
     bool started = false;
     bool finished = false;
     uint32_t wait_mq = 0;
+    std::vector<uint32_t> wait_call_stack;
     bool ran_cycle = false;
     bool ran_this_tick = false;
     void* fiber = nullptr;

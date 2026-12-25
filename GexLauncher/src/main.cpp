@@ -1,3 +1,4 @@
+#ifdef _WIN32
 ﻿#include "launcher_config.hpp"
 #include <windows.h>
 #include <commctrl.h>
@@ -447,3 +448,150 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     }
     return 0;
 }
+
+#else
+#include "launcher_config.hpp"
+#include <SDL3/SDL.h>
+#include <cstdio>
+
+struct BtnRect { float x, y, w, h; const char* label; };
+static bool point_in(const BtnRect& r, float mx, float my) {
+    return mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+}
+
+int main(int, char**) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
+    GamePaths paths = detect_game_paths();
+    LauncherSettings settings = load_launcher_settings(paths);
+
+    SDL_Window* win = SDL_CreateWindow("Gex: The Media Dimension Collection — Launcher", 860, 520, 0);
+    SDL_Renderer* ren = SDL_CreateRenderer(win, nullptr);
+    std::string status = "Ready — Click PLAY GEX 64 or use keys [1]=Play, [S]=Scale, [A]=Aspect, [T]=Filter, [F]=Fullscreen";
+
+    auto launch_or_build = [&](bool is_gex64, bool force_build) {
+        auto& rom = is_gex64 ? paths.gex64_rom : paths.gex3_rom;
+        const auto& exe = is_gex64 ? paths.gex64_exe : paths.gex3_exe;
+        const auto& proj = is_gex64 ? paths.gex64_proj : paths.gex3_proj;
+        const char* code = is_gex64 ? "NX2E" : "NX3E";
+        const char* title = is_gex64 ? "Select Gex 64 ROM (NX2E)" : "Select Gex 3 ROM (NX3E)";
+
+        if (rom.empty() || !std::filesystem::exists(rom)) {
+            if (!prompt_user_for_rom(nullptr, code, title, rom)) {
+                status = std::string("No valid ") + code + " ROM selected.";
+                return;
+            }
+        }
+        save_launcher_settings(paths, settings);
+        if (force_build || !std::filesystem::exists(exe)) {
+            status = std::string("Building ") + code + " natively on Linux... please wait.";
+            SDL_SetRenderDrawColor(ren, 18, 22, 30, 255);
+            SDL_RenderClear(ren);
+            SDL_RenderPresent(ren);
+            std::string log;
+            if (!build_game_from_rom(paths, rom, proj, log)) {
+                status = "Build error: " + log;
+                return;
+            }
+            paths = detect_game_paths();
+        }
+        status = std::string("Launching ") + code + "...";
+        if (!launch_game_and_wait(is_gex64 ? paths.gex64_exe : paths.gex3_exe, rom, false)) {
+            status = std::string("Failed to launch ") + code + ".";
+        }
+    };
+
+    bool running = true;
+    while (running) {
+        BtnRect b_play64  {  40, 110, 370, 90, "PLAY GEX 64: ENTER THE GECKO" };
+        BtnRect b_play3   { 450, 110, 370, 90, "GEX 3 (WINDOWS ONLY FOR NOW)" };
+        BtnRect b_bld64   {  40, 212, 370, 42, "REBUILD GEX 64 FROM ROM [Shift+1]" };
+        BtnRect b_bld3    { 450, 212, 370, 42, "REBUILD GEX 3 FROM ROM [Shift+2]" };
+        BtnRect b_scale   {  40, 290, 250, 48, "" };
+        BtnRect b_aspect  { 305, 290, 250, 48, "" };
+        BtnRect b_filter  { 570, 290, 250, 48, "" };
+        BtnRect b_fs      {  40, 352, 380, 48, "" };
+        BtnRect b_rumble  { 440, 352, 380, 48, "" };
+
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) running = false;
+            else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                if (ev.key.key == SDLK_ESCAPE) running = false;
+                else if (ev.key.key == SDLK_1) launch_or_build(true, shift);
+                else if (ev.key.key == SDLK_2) status = "Gex 3 is currently supported on Windows; Gex 64 is ready on Linux!";
+                else if (ev.key.key == SDLK_S) { settings.res_scale = (settings.res_scale % 3) + 1; save_launcher_settings(paths, settings); }
+                else if (ev.key.key == SDLK_A) { settings.aspect_mode = (settings.aspect_mode == "4:3") ? "widescreen" : "4:3"; save_launcher_settings(paths, settings); }
+                else if (ev.key.key == SDLK_T) {
+                    settings.texture_filter = (settings.texture_filter == "n64_3point") ? "nearest" : (settings.texture_filter == "nearest" ? "auto" : "n64_3point");
+                    save_launcher_settings(paths, settings);
+                }
+                else if (ev.key.key == SDLK_F) { settings.fullscreen = !settings.fullscreen; save_launcher_settings(paths, settings); }
+                else if (ev.key.key == SDLK_R) { settings.rumble = !settings.rumble; save_launcher_settings(paths, settings); }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                float mx = ev.button.x, my = ev.button.y;
+                if (point_in(b_play64, mx, my)) launch_or_build(true, false);
+                else if (point_in(b_play3, mx, my)) status = "Gex 3 is currently supported on Windows; Gex 64 is ready on Linux!";
+                else if (point_in(b_bld64, mx, my)) launch_or_build(true, true);
+                else if (point_in(b_bld3, mx, my)) status = "Gex 3 is currently supported on Windows; Gex 64 is ready on Linux!";
+                else if (point_in(b_scale, mx, my)) { settings.res_scale = (settings.res_scale % 3) + 1; save_launcher_settings(paths, settings); }
+                else if (point_in(b_aspect, mx, my)) { settings.aspect_mode = (settings.aspect_mode == "4:3") ? "widescreen" : "4:3"; save_launcher_settings(paths, settings); }
+                else if (point_in(b_filter, mx, my)) {
+                    settings.texture_filter = (settings.texture_filter == "n64_3point") ? "nearest" : (settings.texture_filter == "nearest" ? "auto" : "n64_3point");
+                    save_launcher_settings(paths, settings);
+                }
+                else if (point_in(b_fs, mx, my)) { settings.fullscreen = !settings.fullscreen; save_launcher_settings(paths, settings); }
+                else if (point_in(b_rumble, mx, my)) { settings.rumble = !settings.rumble; save_launcher_settings(paths, settings); }
+            }
+        }
+
+        SDL_SetRenderDrawColor(ren, 16, 20, 28, 255);
+        SDL_RenderClear(ren);
+
+        auto draw_btn = [&](const BtnRect& b, Uint8 r, Uint8 g, Uint8 bl, const char* txt) {
+            SDL_FRect rc{ b.x, b.y, b.w, b.h };
+            SDL_SetRenderDrawColor(ren, r, g, bl, 255);
+            SDL_RenderFillRect(ren, &rc);
+            SDL_SetRenderDrawColor(ren, 95, 115, 145, 255);
+            SDL_RenderRect(ren, &rc);
+            SDL_SetRenderDrawColor(ren, 245, 248, 255, 255);
+            SDL_RenderDebugText(ren, b.x + 14.f, b.y + (b.h * 0.5f) - 4.f, txt);
+        };
+
+        SDL_SetRenderDrawColor(ren, 110, 231, 183, 255);
+        SDL_RenderDebugText(ren, 40.f, 32.f, "GEX: THE MEDIA DIMENSION COLLECTION — NATIVE LINUX & WINDOWS LAUNCHER (v1.0.7)");
+        std::string rom_info = std::string("Gex 64 ROM: ") + (paths.gex64_rom.empty() ? "Not Found" : paths.gex64_rom.filename().string()) +
+                               "   |   Gex 3 ROM: " + (paths.gex3_rom.empty() ? "Not Found" : paths.gex3_rom.filename().string());
+        SDL_SetRenderDrawColor(ren, 180, 195, 215, 255);
+        SDL_RenderDebugText(ren, 40.f, 62.f, rom_info.c_str());
+
+        draw_btn(b_play64, 22, 101, 52, b_play64.label);
+        draw_btn(b_play3,  29, 78, 136, b_play3.label);
+        draw_btn(b_bld64,  38, 46, 62,  b_bld64.label);
+        draw_btn(b_bld3,   38, 46, 62,  b_bld3.label);
+
+        char s_buf[64], a_buf[64], t_buf[64], f_buf[64], r_buf[64];
+        std::snprintf(s_buf, sizeof(s_buf), "Scale [S]: %dx (%dx%d)", settings.res_scale, 320 * settings.res_scale, 240 * settings.res_scale);
+        std::snprintf(a_buf, sizeof(a_buf), "Aspect [A]: %s", settings.aspect_mode.c_str());
+        std::snprintf(t_buf, sizeof(t_buf), "Filter [T]: %s", settings.texture_filter.c_str());
+        std::snprintf(f_buf, sizeof(f_buf), "Borderless Fullscreen [F]: %s", settings.fullscreen ? "ON" : "OFF");
+        std::snprintf(r_buf, sizeof(r_buf), "Rumble Pak [R]: %s", settings.rumble ? "ON" : "OFF");
+
+        draw_btn(b_scale,  34, 42, 58, s_buf);
+        draw_btn(b_aspect, 34, 42, 58, a_buf);
+        draw_btn(b_filter, 34, 42, 58, t_buf);
+        draw_btn(b_fs,     34, 42, 58, f_buf);
+        draw_btn(b_rumble, 34, 42, 58, r_buf);
+
+        SDL_SetRenderDrawColor(ren, 250, 204, 21, 255);
+        SDL_RenderDebugText(ren, 40.f, 440.f, status.c_str());
+        SDL_RenderPresent(ren);
+        SDL_Delay(16);
+    }
+
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}
+#endif

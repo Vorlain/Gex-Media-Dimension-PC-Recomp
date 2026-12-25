@@ -19,7 +19,7 @@
     {
       "id": "gex3",
       "label": "Gex 3: Deep Cover Gecko ROM (USA .z64, .n64, .v64)",
-      "role": "other",
+      "role": "game",
       "optional": true,
       "into": "N64_ROMs",
       "formats": [
@@ -32,7 +32,10 @@
     }
   ],
   "start": {
-    "program": ["GexLauncher.exe"]
+    "program": ["GexLauncher.exe"],
+    "linux": {
+      "program": ["recomp_gpu_launch.sh", "./GexLauncher"]
+    }
   },
   "config": [
     {
@@ -99,7 +102,7 @@
     },
     {
       "id": "rumble",
-      "label": "XInput Rumble Pak Vibration",
+      "label": "Rumble Pak Vibration",
       "type": "boolean",
       "default": true,
       "config": "main",

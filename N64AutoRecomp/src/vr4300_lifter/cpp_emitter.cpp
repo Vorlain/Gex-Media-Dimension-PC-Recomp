@@ -97,6 +97,7 @@ void invoke_libultra_hook(CpuContext& ctx, const char* symbol_name, uint32_t vad
 #include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -106,6 +107,9 @@ void invoke_libultra_hook(CpuContext& ctx, const char* symbol_name, uint32_t vad
 #include <windows.h>
 #include <commdlg.h>
 #pragma comment(lib, "comdlg32.lib")
+#else
+#include <SDL3/SDL.h>
+#endif
 
 extern const std::unordered_map<uint32_t, n64_rt::RecompFunc> kRecompFunctionTable;
 
@@ -160,6 +164,7 @@ std::filesystem::path find_rom_auto(const std::filesystem::path& exe_dir) {{
 }}
 
 std::filesystem::path pick_rom_dialog(const std::filesystem::path& initial_dir) {{
+#ifdef _WIN32
     char file_buf[MAX_PATH] = {{}};
     std::string init_str = initial_dir.string();
     OPENFILENAMEA ofn{{}};
@@ -174,10 +179,25 @@ std::filesystem::path pick_rom_dialog(const std::filesystem::path& initial_dir) 
         return std::filesystem::path(file_buf);
     }}
     return {{}};
+#else
+    (void)initial_dir;
+    if (!SDL_Init(SDL_INIT_VIDEO)) return {{}};
+    struct DialogState {{ bool done = false; std::string picked; }} st;
+    const SDL_DialogFileFilter filters[] = {{ {{ "N64 ROM Files", "z64;n64;v64" }}, {{ "All Files", "*" }} }};
+    SDL_ShowOpenFileDialog([](void* ud, const char* const* filelist, int) {{
+        auto* s = static_cast<DialogState*>(ud);
+        if (filelist && filelist[0]) s->picked = filelist[0];
+        s->done = true;
+    }}, &st, nullptr, filters, 2, nullptr, false);
+    while (!st.done) {{ SDL_PumpEvents(); SDL_Delay(10); }}
+    if (!st.picked.empty()) return std::filesystem::path(st.picked);
+    return {{}};
+#endif
 }}
 
 }} // namespace
 
+#ifdef _WIN32
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {{
     const int argc = __argc;
     char** argv = __argv;
@@ -196,6 +216,11 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {{
     char exe_buf[MAX_PATH] = {{}};
     GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
     const std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+#else
+int main(int argc, char** argv) {{
+    std::error_code exe_ec;
+    const std::filesystem::path exe_dir = std::filesystem::read_symlink("/proc/self/exe", exe_ec).parent_path();
+#endif
 
     std::filesystem::path rom_path;
     for (int i = 1; i < argc; ++i) {{
@@ -255,24 +280,48 @@ add_library(n64_rom_analyzer STATIC
     "${{TOOLKIT_DIR}}/src/n64_analyzer/libultra_detector.cpp"
 )
 
-add_library(n64_native_runtime STATIC
-    "${{TOOLKIT_DIR}}/src/n64_runtime/runtime_core.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/os_scheduler.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/os_events.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/win32_display.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/f3dex2_renderer.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/n64_audio.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/save_pak.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/audio_hub.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/cartridge_hub.cpp"
-    "${{TOOLKIT_DIR}}/src/n64_runtime/overlay_hub.cpp"
-)
-target_link_libraries(n64_native_runtime PUBLIC n64_rom_analyzer)
-
-file(GLOB RECOMP_SOURCES "src/*.cpp")
-add_executable({0}_Recomp ${{RECOMP_SOURCES}})
-target_link_libraries({0}_Recomp PRIVATE n64_native_runtime user32 gdi32 winmm hid comdlg32 d3d11 dxgi d3dcompiler)
-set_target_properties({0}_Recomp PROPERTIES WIN32_EXECUTABLE TRUE)
+if(WIN32)
+    add_library(n64_native_runtime STATIC
+        "${{TOOLKIT_DIR}}/src/n64_runtime/runtime_core.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/os_scheduler.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/os_events.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/win32_display.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/f3dex2_renderer.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/n64_audio.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/save_pak.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/audio_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/cartridge_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/overlay_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/message_hub.cpp"
+    )
+    target_link_libraries(n64_native_runtime PUBLIC n64_rom_analyzer)
+    file(GLOB RECOMP_SOURCES "src/*.cpp")
+    add_executable({0}_Recomp ${{RECOMP_SOURCES}})
+    target_link_libraries({0}_Recomp PRIVATE n64_native_runtime user32 gdi32 winmm hid comdlg32 d3d11 dxgi d3dcompiler)
+    set_target_properties({0}_Recomp PROPERTIES WIN32_EXECUTABLE TRUE)
+else()
+    find_package(SDL3 REQUIRED)
+    find_package(OpenGL REQUIRED)
+    add_library(n64_native_runtime STATIC
+        "${{TOOLKIT_DIR}}/src/n64_runtime/runtime_core.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/os_scheduler.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/os_events.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/sdl3_display.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/f3dex2_renderer.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/n64_audio.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/save_pak.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/audio_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/cartridge_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/overlay_hub.cpp"
+        "${{TOOLKIT_DIR}}/src/n64_runtime/message_hub.cpp"
+    )
+    set(CMAKE_CXX_FLAGS "${{CMAKE_CXX_FLAGS}} -include \"${{TOOLKIT_DIR}}/include/n64_runtime/posix_compat.hpp\" -Wno-narrowing")
+    target_link_libraries(n64_native_runtime PUBLIC n64_rom_analyzer SDL3::SDL3 OpenGL::GL pthread dl)
+    file(GLOB RECOMP_SOURCES "src/*.cpp")
+    add_executable({0}_Recomp ${{RECOMP_SOURCES}})
+    target_compile_options({0}_Recomp PRIVATE -Wno-narrowing)
+    target_link_libraries({0}_Recomp PRIVATE n64_native_runtime)
+endif()
 )", rom_.header().game_code);
 }
 std::string CppEmitter::emit_function_cpp(const DiscoveredFunction& fn, EmitStats& stats) const {
@@ -283,12 +332,26 @@ std::string CppEmitter::emit_function_cpp(const DiscoveredFunction& fn, EmitStat
     }
 
     std::unordered_set<uint32_t> valid_labels;
+    std::unordered_set<uint32_t> branch_targets;
     for (uint32_t scan_pc = fn.start_vaddr; scan_pc < fn.end_vaddr; scan_pc += 4) {
         const size_t scan_off = fn.rom_offset + (scan_pc - fn.start_vaddr);
         if (scan_off + 4 > rom_.size()) break;
         valid_labels.insert(scan_pc);
         const auto scan_inst = mips::decode_instruction(rom_.read_u32(scan_off), scan_pc);
-        if (scan_inst.has_delay_slot && scan_off + 8 <= rom_.size()) scan_pc += 4;
+        if ((scan_inst.is_branch || scan_inst.op == mips::Opcode::J || scan_inst.op == mips::Opcode::Jal) &&
+            scan_inst.target != 0) {
+            branch_targets.insert(scan_inst.target);
+        }
+    }
+    std::unordered_set<uint32_t> targeted_delay_slots;
+    for (uint32_t scan_pc = fn.start_vaddr; scan_pc < fn.end_vaddr; scan_pc += 4) {
+        const size_t scan_off = fn.rom_offset + (scan_pc - fn.start_vaddr);
+        if (scan_off + 4 > rom_.size()) break;
+        const auto scan_inst = mips::decode_instruction(rom_.read_u32(scan_off), scan_pc);
+        if (scan_inst.has_delay_slot && scan_off + 8 <= rom_.size()) {
+            if (branch_targets.contains(scan_pc + 4)) targeted_delay_slots.insert(scan_pc + 4);
+            scan_pc += 4;
+        }
     }
 
     std::string out = std::format("void {}(n64_rt::CpuContext& ctx) {{\n    ctx.r[0] = 0;\n", fn.name);
@@ -328,13 +391,27 @@ std::string CppEmitter::emit_function_cpp(const DiscoveredFunction& fn, EmitStat
                 else if (inst.op == mips::Opcode::Bc1t || inst.op == mips::Opcode::Bc1tl) cond = "ctx.cp1_cond";
                 else if (inst.op == mips::Opcode::Bc1f || inst.op == mips::Opcode::Bc1fl) cond = "!ctx.cp1_cond";
 
+                const bool self_branch = (inst.target == pc);
                 if (inst.is_likely) {
-                    out += std::format("    if ({}) {{\n{}\n        goto L_{:08X};\n    }}\n", cond, delay_cpp, inst.target);
+                    if (self_branch) out += std::format("    if ({}) {{\n{}\n        n64_rt::global_runtime().cooperative_yield();\n        goto L_{:08X};\n    }}\n", cond, delay_cpp, inst.target);
+                    else out += std::format("    if ({}) {{\n{}\n        goto L_{:08X};\n    }}\n", cond, delay_cpp, inst.target);
                 } else {
-                    out += std::format("    {{ bool take = ({});\n{}\n    if (take) {{ if (n64_rt::global_runtime().abort_current_thread_) return; goto L_{:08X}; }} }}\n", cond, delay_cpp, inst.target);
+                    if (self_branch) out += std::format("    {{ bool take = ({});\n{}\n    if (take) {{ n64_rt::global_runtime().cooperative_yield(); if (n64_rt::global_runtime().abort_current_thread_) return; goto L_{:08X}; }} }}\n", cond, delay_cpp, inst.target);
+                    else out += std::format("    {{ bool take = ({});\n{}\n    if (take) {{ if (n64_rt::global_runtime().abort_current_thread_) return; goto L_{:08X}; }} }}\n", cond, delay_cpp, inst.target);
                 }
             } else {
                 out += delay_cpp + "\n";
+            }
+            if (targeted_delay_slots.contains(pc + 4)) {
+                if (valid_labels.contains(pc + 8)) {
+                    out += std::format("    goto L_{:08X};\n", pc + 8);
+                    out += std::format("L_{:08X}:;\n", pc + 4);
+                    out += delay_cpp + "\n";
+                } else {
+                    out += std::format("L_{:08X}:;\n", pc + 4);
+                    out += delay_cpp + "\n";
+                    out += "    return;\n";
+                }
             }
             pc += 4; // Skip delay slot on next iteration
         } else {

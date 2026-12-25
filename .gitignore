@@ -17,4 +17,5 @@ out/
 Gex64_Recomp/
 Gex3_Recomp/
 overlays/
-audio/
+audio/.aider*
+*.bak

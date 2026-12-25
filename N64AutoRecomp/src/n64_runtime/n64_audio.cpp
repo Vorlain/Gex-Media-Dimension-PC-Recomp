@@ -6,13 +6,28 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+
+#else
+#include <thread>
+#include <chrono>
+using HWAVEOUT = void*;
+struct WAVEHDR { char* lpData = nullptr; uint32_t dwBufferLength = 0; };
+namespace n64_rt {
+void n64_sdl3_submit_audio(const int16_t* stereo_pcm, size_t byte_len, uint32_t rate_hz);
+int n64_sdl3_queued_bytes();
+void n64_sdl3_close_audio();
+}
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <fstream>
+#include <string>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -24,6 +39,7 @@ struct N64AudioSystem::WaveSlot {
     bool prepared = false;
 };
 
+#ifdef _WIN32
 struct N64AudioSystem::WaveOutCallback {
     static void CALLBACK proc(HWAVEOUT hwo, UINT uMsg, DWORD_PTR dwInstance,
                               DWORD_PTR dwParam1, DWORD_PTR /*dwParam2*/) {
@@ -39,6 +55,10 @@ struct N64AudioSystem::WaveOutCallback {
         self->active_callbacks_.fetch_sub(1, std::memory_order_acq_rel);
     }
 };
+
+#else
+struct N64AudioSystem::WaveOutCallback {};
+#endif
 
 namespace {
 
@@ -90,6 +110,7 @@ inline void wr_be16(uint8_t* p, int16_t v) noexcept {
 
 } // namespace
 
+#ifdef _WIN32
 N64AudioSystem::N64AudioSystem() : wave_slots_(kWaveBlockCount) {
     // Request 1ms Windows scheduler resolution so 60Hz VI pacing and waveOut streaming never oversleep 15.6ms
     if (timeBeginPeriod(1) == TIMERR_NOERROR) {
@@ -213,14 +234,84 @@ bool N64AudioSystem::ensure_waveout_open(uint32_t target_hw_rate) {
         }
     }
 
-    if (!logged_waveout_open_) {
-        logged_waveout_open_ = true;
-        diag_logs_.push_back(std::format(
-            "[AUDIO_AI] waveOut opened: {} Hz 16-bit stereo ({} x {} byte callback blocks, {} frame ring)",
-            hw_rate, kWaveBlockCount, kWaveBlockBytes, kRingCapacityFrames));
-    }
+    logged_waveout_open_ = true;
     return true;
 }
+
+#else
+namespace { std::thread g_n64_audio_thread; }
+N64AudioSystem::N64AudioSystem() : wave_slots_(kWaveBlockCount) {
+    for (int i = 0; i < 8; ++i) { adpcm_book_[i] = 0; adpcm_book_[8 + i] = 2048; }
+}
+N64AudioSystem::~N64AudioSystem() { close_waveout(); }
+uint32_t N64AudioSystem::normalize_waveout_rate(uint32_t hz) noexcept { return (hz > 26000u) ? 32000u : 22050u; }
+void N64AudioSystem::close_waveout() {
+    closing_.store(true, std::memory_order_release);
+    if (g_n64_audio_thread.joinable()) g_n64_audio_thread.join();
+    hwaveout_ = nullptr;
+    opened_rate_ = 0;
+    n64_sdl3_close_audio();
+    std::lock_guard<std::mutex> ring_lock(ring_mutex_);
+    ring_read_ = ring_write_ = ring_count_ = 0;
+    last_out_l_ = last_out_r_ = 0;
+    pending_ai_buf_sizes_.clear();
+    completed_buffers_ = 0;
+    closing_.store(false, std::memory_order_release);
+}
+bool N64AudioSystem::ensure_waveout_open(uint32_t target_hw_rate) {
+    const uint32_t hw_rate = normalize_waveout_rate(target_hw_rate);
+    if (hwaveout_ && opened_rate_ == hw_rate) return true;
+    close_waveout();
+    closing_.store(false, std::memory_order_release);
+    hwaveout_ = reinterpret_cast<void*>(uintptr_t(1));
+    opened_rate_ = hw_rate;
+    wave_slots_[0].pcm.fill(0);
+    wave_slots_[0].hdr.lpData = reinterpret_cast<char*>(wave_slots_[0].pcm.data());
+    wave_slots_[0].hdr.dwBufferLength = uint32_t(kWaveBlockBytes);
+    g_n64_audio_thread = std::thread([this, hw_rate]() {
+        std::vector<int16_t> chunk(kWaveBlockFrames * 2u);
+        const int max_hw_queue = int(hw_rate) * 4 / 12; // ~83 ms max hardware queue
+        while (!closing_.load(std::memory_order_acquire)) {
+            if (n64_sdl3_queued_bytes() > max_hw_queue) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            size_t to_pull = 0;
+            {
+                std::lock_guard<std::mutex> lock(ring_mutex_);
+                to_pull = std::min<size_t>(ring_count_, kWaveBlockFrames);
+                for (size_t i = 0; i < to_pull; ++i) {
+                    const StereoFrame f = ring_samples_[ring_read_];
+                    ring_read_ = (ring_read_ + 1u) & (kRingCapacityFrames - 1u);
+                    chunk[i * 2u + 0u] = f.l;
+                    chunk[i * 2u + 1u] = f.r;
+                    last_out_l_ = f.l;
+                    last_out_r_ = f.r;
+                }
+                ring_count_ -= to_pull;
+                uint32_t consumed_bytes = static_cast<uint32_t>(to_pull * 4u);
+                while (consumed_bytes > 0 && !pending_ai_buf_sizes_.empty()) {
+                    uint32_t& front_bytes = pending_ai_buf_sizes_.front();
+                    if (consumed_bytes >= front_bytes) {
+                        consumed_bytes -= front_bytes;
+                        pending_ai_buf_sizes_.pop_front();
+                        ++completed_buffers_;
+                    } else {
+                        front_bytes -= consumed_bytes;
+                        consumed_bytes = 0;
+                    }
+                }
+            }
+            if (to_pull > 0) {
+                n64_sdl3_submit_audio(chunk.data(), to_pull * 4u, hw_rate);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+    });
+    return true;
+}
+#endif
 
 void N64AudioSystem::on_wave_block_done(void* hwo_ptr, void* hdr_ptr) {
     HWAVEOUT hwo = static_cast<HWAVEOUT>(hwo_ptr);
@@ -285,8 +376,12 @@ void N64AudioSystem::on_wave_block_done(void* hwo_ptr, void* hdr_ptr) {
     }
 
     if (!closing_.load(std::memory_order_acquire)) {
+#ifdef _WIN32
         hdr->dwBufferLength = static_cast<DWORD>(kWaveBlockBytes);
         waveOutWrite(hwo, hdr, sizeof(WAVEHDR));
+#else
+        (void)hwo; (void)hdr;
+#endif
     }
 }
 
@@ -340,11 +435,20 @@ int32_t N64AudioSystem::enqueue_next_buffer(const uint8_t* rdram, size_t rdram_s
     std::lock_guard<std::mutex> lock(ring_mutex_);
     pending_ai_buf_sizes_.push_back(len_bytes);
     ++waveout_buffers_queued_;
+    int32_t peak_sample = 0;
+    uint64_t nonzero_samples = 0;
 
     for (uint32_t i = 0; i < total_frames; ++i) {
         const uint8_t* sp = src_base + i * 4u;
-        const float in_l = static_cast<float>(rd_be16(sp + 0u));
-        const float in_r = static_cast<float>(rd_be16(sp + 2u));
+        const int16_t raw_l = rd_be16(sp + 0u);
+        const int16_t raw_r = rd_be16(sp + 2u);
+        const float in_l = static_cast<float>(raw_l);
+        const float in_r = static_cast<float>(raw_r);
+        const int32_t al = raw_l < 0 ? -static_cast<int32_t>(raw_l) : static_cast<int32_t>(raw_l);
+        const int32_t ar = raw_r < 0 ? -static_cast<int32_t>(raw_r) : static_cast<int32_t>(raw_r);
+        if (al > peak_sample) peak_sample = al;
+        if (ar > peak_sample) peak_sample = ar;
+        if (raw_l != 0 || raw_r != 0) ++nonzero_samples;
 
         // Continuous 1-pole DC-offset removal filter: y[n] = x[n] - x[n-1] + R * y[n-1]
         const float out_l = (in_l - dc_in_l_) + kDcAlpha * dc_out_l_;
@@ -368,6 +472,14 @@ int32_t N64AudioSystem::enqueue_next_buffer(const uint8_t* rdram, size_t rdram_s
         ++ring_count_;
     }
 
+    {
+        static std::atomic<int> enq_dbg{0};
+        const int n = enq_dbg.fetch_add(1, std::memory_order_relaxed);
+        if (n < 20 || (n % 200) == 0) {
+            std::ofstream ad("audio_diag.log", std::ios::app);
+            if (ad) ad << std::format("[ENQ] n={} addr={:#010x} len={} peak={} nonzero={}/{}\n", n, addr_vaddr_or_phys, len_bytes, peak_sample, nonzero_samples, total_frames);
+        }
+    }
     // Cap buffered latency: if ring_count_ ever exceeds 8,192 stereo frames (~370 ms @ 22050 Hz),
     // trim back to ~65 ms (1,440 frames = 5,760 bytes) with a 64-sample cosine crossfade.
     constexpr size_t kMaxBufferedFrames = 8192u;
@@ -394,17 +506,6 @@ int32_t N64AudioSystem::enqueue_next_buffer(const uint8_t* rdram, size_t rdram_s
                 clamp_s16(static_cast<int32_t>(std::lrintf(r)))
             };
         }
-    }
-
-    if (waveout_buffers_queued_ == 10 || waveout_buffers_queued_ == 180) {
-        const size_t rc = ring_count_;
-        const uint64_t ur = underrun_count_;
-        const uint64_t ot = overflow_trim_count_;
-        const uint32_t rate = opened_rate_;
-        std::lock_guard<std::mutex> dlock(device_mutex_);
-        diag_logs_.push_back(std::format(
-            "[AUDIO_AI] buf=#{} addr={:#010x} len={}B ring={} frames ({:.1f} ms) rate={} Hz underruns={} trims={}",
-            waveout_buffers_queued_, addr_vaddr_or_phys, len_bytes, rc, (rc * 1000.0) / (rate ? rate : 22050u), rate, ur, ot));
     }
 
     return 0;
@@ -477,13 +578,20 @@ void N64AudioSystem::process_audio_alist(uint8_t* rdram, size_t rdram_size,
     };
 
     uint32_t adpcm_ops = 0, resample_ops = 0, envmix_ops = 0, mixer_ops = 0, interleave_ops = 0;
+    uint32_t last_save_dst = 0, last_save_count = 0; int save_ops = 0; int op0_hist[16]{}; uint32_t op_all[128]{};
+    const bool dump_cmds = (audio_task_count_ == 1);
+    std::ofstream cmd_file;
+    if (dump_cmds) cmd_file.open("audio_cmds.log", std::ios::trunc);
 
     for (uint32_t off = 0; off + 8 <= max_bytes; off += 8) {
         const uint32_t w0 = rd_be32(rdram + list_phys + off);
         const uint32_t w1 = rd_be32(rdram + list_phys + off + 4);
-        const uint8_t op = static_cast<uint8_t>((w0 >> 24) & 0x7Fu);
+                        const uint8_t op = static_cast<uint8_t>((w0 >> 24) & 0x7Fu);
+                if (op < 16) ++op0_hist[op];
+                ++op_all[op & 127u];
+                if (dump_cmds && cmd_file && off < 8u * 400u) cmd_file << std::format("off={:#06x} op={:#04x} w0={:#010x} w1={:#010x}\n", off, op, w0, w1);
 
-        switch (op) {
+                switch (op) {
             case 0x00: // A_SPNOOP
                 break;
 
@@ -716,8 +824,15 @@ void N64AudioSystem::process_audio_alist(uint8_t* rdram, size_t rdram_size,
                 const uint32_t count = (static_cast<uint32_t>(buf_count_) + 7u) & ~7u;
                 if (dram_src < rdram_size) {
                     const uint32_t safe_len = static_cast<uint32_t>(std::min<size_t>(count, rdram_size - dram_src));
+                    int lnz = 0; int16_t lpeak = 0;
                     for (uint32_t i = 0; i < safe_len; ++i) {
-                        dmem_[(dmem_dst + i) & kDmemMask] = rdram[dram_src + i];
+                        const uint8_t b = rdram[dram_src + i];
+                        if (b != 0) ++lnz;
+                        dmem_[(dmem_dst + i) & kDmemMask] = b;
+                    }
+                    if (dump_cmds && cmd_file && dram_src + 1 < rdram_size) {
+                        for (uint32_t i = 0; i + 1 < safe_len; i += 2) { const int16_t v = rd_be16(rdram + dram_src + i); if (v > lpeak) lpeak = v; else if (-int32_t(v) > lpeak) lpeak = -int32_t(v); }
+                        cmd_file << std::format("  LOADBUFF src={:#010x} dst={:#x} len={} nzbytes={} peak={}\n", dram_src, dmem_dst, safe_len, lnz, lpeak);
                     }
                 }
                 break;
@@ -820,6 +935,7 @@ void N64AudioSystem::process_audio_alist(uint8_t* rdram, size_t rdram_size,
                 const uint32_t dmem_src = static_cast<uint32_t>(buf_out_) & ~3u;
                 const uint32_t dram_dst = seg_resolve(w1) & ~7u;
                 const uint32_t count = (static_cast<uint32_t>(buf_count_) + 7u) & ~7u;
+                ++save_ops; last_save_dst = dram_dst; last_save_count = count;
                 if (dram_dst < rdram_size) {
                     const uint32_t safe_len = static_cast<uint32_t>(std::min<size_t>(count, rdram_size - dram_dst));
                     for (uint32_t i = 0; i < safe_len; ++i) {
@@ -1016,13 +1132,34 @@ void N64AudioSystem::process_audio_alist(uint8_t* rdram, size_t rdram_size,
         }
     }
 
-    if (!logged_abi_summary_ && adpcm_ops > 0 && resample_ops > 0 && envmix_ops > 0) {
-        std::lock_guard<std::mutex> lock(device_mutex_);
-        logged_abi_summary_ = true;
-        diag_logs_.push_back(std::format(
-            "[AUDIO_ABI] task=#{} cmds={} adpcm={} resample={} envmix={} mixer={} interleave={} rate={} Hz",
-            audio_task_count_, max_bytes / 8u, adpcm_ops, resample_ops, envmix_ops, mixer_ops, interleave_ops, sample_rate_));
+    {
+        static int task_dbg = 0;
+        if (task_dbg++ < 4 || (audio_task_count_ % 300) == 0) {
+            int nz = 0; int32_t peak = 0;
+            for (uint32_t i = 0; i + 1 < last_save_count && last_save_dst + i + 1 < rdram_size; i += 2) {
+                const int16_t v = rd_be16(rdram + last_save_dst + i);
+                if (v != 0) ++nz;
+                if (v > peak) peak = v; else if (-int32_t(v) > peak) peak = -int32_t(v);
+            }
+            std::ofstream ad("audio_diag.log", std::ios::app);
+            if (ad && task_dbg <= 2) {
+                ad << "  DMEM:";
+                for (uint32_t blk : {0x000u, 0x140u, 0x280u, 0x440u, 0x580u, 0x6c0u, 0x800u, 0x940u}) {
+                    int bnz = 0; int16_t bpk = 0;
+                    for (uint32_t i = 0; i + 1 < 0x140u; i += 2) { const int16_t v = rd_be16(&dmem_[(blk + i) & kDmemMask]); if (v != 0) ++bnz; if (v > bpk) bpk = v; else if (-int32_t(v) > bpk) bpk = -int32_t(v); }
+                    ad << std::format(" {:#x}:nz={},pk={}", blk, bnz, bpk);
+                }
+                ad << "\n";
+            }
+            std::string all_hist;
+            for (int i = 0; i < 128; ++i) if (op_all[i]) all_hist += std::format("{}:{}({}) ", i, op_all[i], (char)(i < 32 ? (i < 16 ? 'a' + i : 'A' + i - 16) : '?'));
+            if (ad) ad << std::format("  ALLOPS {}\n", all_hist);
+            if (ad) ad << std::format("[TASK] n={} bytes={} hist=[{}] saves={} save_dst={:#010x} cnt={} nz={} peak={} buf_in={:#x} buf_out={:#x} count={:#x} vol=({},{}) tgt=({},{}) dry={} wet={}\n",
+                audio_task_count_, alist_bytes, std::format("{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", op0_hist[0],op0_hist[1],op0_hist[2],op0_hist[3],op0_hist[4],op0_hist[5],op0_hist[6],op0_hist[7],op0_hist[8],op0_hist[9],op0_hist[10],op0_hist[11],op0_hist[12],op0_hist[13],op0_hist[14],op0_hist[15]),
+                save_ops, last_save_dst, last_save_count, nz, peak, buf_in_, buf_out_, buf_count_, setvol_l_, setvol_r_, settgt_l_, settgt_r_, setdry_, setwet_);
+        }
     }
+    (void)adpcm_ops; (void)resample_ops; (void)envmix_ops; (void)mixer_ops; (void)interleave_ops;
 }
 
 } // namespace n64_rt

@@ -41,7 +41,12 @@ bool OsEventManager::post_mesg_to_queue(uint8_t* rdram, size_t rdram_size, uint3
 bool OsEventManager::trigger_event(RuntimeEnvironment& rt, uint32_t event_id) {
     auto it = events_.find(event_id);
     if (it == events_.end()) return false;
-    return post_mesg_to_queue(rt.cpu().rdram, RuntimeEnvironment::kRdramSize, it->second.mq_vaddr, it->second.msg);
+    const bool ok = post_mesg_to_queue(rt.cpu().rdram, RuntimeEnvironment::kRdramSize, it->second.mq_vaddr, it->second.msg);
+    if (rt.post380_) {
+        static int ev_logs = 0;
+        if (ev_logs++ < 3000) rt.log_trace(std::format("[EVENT380] id={} mq={:#010x} msg={:#010x} ok={}", event_id, it->second.mq_vaddr, it->second.msg, ok));
+    }
+    return ok;
 }
 
 } // namespace n64_rt

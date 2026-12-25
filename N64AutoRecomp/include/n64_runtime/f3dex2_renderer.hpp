@@ -95,6 +95,7 @@ private:
     void tex_rect(uint32_t w0, uint32_t w1, int s0, int t0, int dsdx, int dtdy, bool flip);
     void set_combine(uint32_t w0, uint32_t w1);
     int cycle_type() const { return int((other_h_ >> 20) & 3); }
+    float rdp_blend_alpha(float comb_alpha) const noexcept;
 
     uint8_t* rdram_ = nullptr;
     size_t rdram_size_ = 0;

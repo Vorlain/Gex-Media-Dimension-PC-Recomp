@@ -1,8 +1,12 @@
-﻿#pragma once
+#pragma once
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+using HWND = void*;
+#endif
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -13,7 +17,7 @@ struct LauncherSettings {
     std::string texture_filter = "n64_3point";
     bool fullscreen = true;
     std::string aspect_mode = "widescreen";
-    std::string controller_type = "auto"; // auto, xbox, playstation, nintendo, keyboard
+    std::string controller_type = "auto";
     bool rumble = true;
 };
 

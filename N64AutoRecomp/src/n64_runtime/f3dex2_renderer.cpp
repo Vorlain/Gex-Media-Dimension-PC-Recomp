@@ -19,10 +19,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#else
+#define _byteswap_ulong __builtin_bswap32
+#endif
 #include "n64_runtime/win32_display.hpp"
 
 namespace n64_rt {
@@ -162,6 +166,7 @@ inline ScanlinePool& scanline_pool() {
 // ---------------------------------------------------------------------------------------------
 // Hardware D3D11 rasterizer
 // ---------------------------------------------------------------------------------------------
+#ifdef _WIN32
 struct F3dex2Renderer::GpuRenderer {
     template <typename T>
     using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -866,7 +871,9 @@ float4 PSMain(VSOut i) : SV_Target {
             st.consts.blendParams[1] = 0.0f;
             st.blend = false;
         } else {
-            const Color out = owner_->run_combiner(Color{0.0f, 0.0f, 0.0f, 1.0f}, 0.0f, 0.0f, 0, false);
+            Color out = owner_->run_combiner(Color{0.0f, 0.0f, 0.0f, 1.0f}, 0.0f, 0.0f, 0, false);
+            st.blend = (owner_->other_l_ & 0x4000u) != 0;
+            if (st.blend) out.a = owner_->rdp_blend_alpha(out.a);
             copyColor(st.consts.solidColor, out);
             copyColor(st.consts.solidColor2, out);
             st.consts.flags[0] = 2;
@@ -875,7 +882,6 @@ float4 PSMain(VSOut i) : SV_Target {
             st.consts.flags[3] = 0;
             st.consts.blendParams[1] = 0.0f;
             st.consts.blendParams[2] = float(scale_);
-            st.blend = (owner_->other_l_ & 0x4000u) != 0;
         }
         st.depthMode = 0;
         st.scissor[0] = 0; st.scissor[1] = 0; st.scissor[2] = w_; st.scissor[3] = h_;
@@ -1081,7 +1087,7 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 
     void resize(int scale) {
-        scale = std::clamp(scale, 1, 4);
+        scale = std::clamp(scale, 1, 3);
         const int nw = 320 * scale, nh = 240 * scale;
         scale_ = scale;
         vertices_.clear();
@@ -1099,6 +1105,572 @@ float4 PSMain(VSOut i) : SV_Target {
     }
 };
 
+#else
+#ifndef GL_GLEXT_PROTOTYPES
+#define GL_GLEXT_PROTOTYPES
+#endif
+#include <SDL3/SDL_opengl.h>
+
+struct F3dex2Renderer::GpuRenderer {
+    struct GpuVertex { float x, y, z, oow, r, g, b, a, so, to; };
+
+    struct TileTexture {
+        GLuint tex = 0;
+        int w = 0, h = 0, fmt = 0, siz = 0, pal = 0;
+        uint64_t last_used = 0;
+        ~TileTexture() { if (tex) glDeleteTextures(1, &tex); }
+    };
+
+    struct GpuConstants {
+        float primColor[4]{}, envColor[4]{}, blendParams[4]{};
+        int32_t rgbMux0[4]{}, alphaMux0[4]{}, rgbMux1[4]{}, alphaMux1[4]{};
+        int32_t tileMeta[3][4]{}, tileWrap[3][4]{}, tileDim[3][4]{}, flags[4]{};
+        float solidColor[4]{}, solidColor2[4]{}, fogColor[4]{}, fogParams[4]{};
+    };
+
+    struct TileKey {
+        uint64_t content_hash = 0;
+        uint32_t fmt = 0, siz = 0, pal = 0, cms = 0, cmt = 0, masks = 0, maskt = 0;
+        uint32_t line = 0, tmem = 0, sl = 0, tl = 0, sh = 0, th = 0, ia = 0, tlut = 0;
+        bool metaEqual(const TileKey& o) const noexcept {
+            return fmt == o.fmt && siz == o.siz && pal == o.pal && cms == o.cms && cmt == o.cmt &&
+                   masks == o.masks && maskt == o.maskt && line == o.line && tmem == o.tmem &&
+                   sl == o.sl && tl == o.tl && sh == o.sh && th == o.th && ia == o.ia && tlut == o.tlut;
+        }
+        bool operator==(const TileKey& o) const noexcept { return content_hash == o.content_hash && metaEqual(o); }
+    };
+    struct TileKeyHash {
+        size_t operator()(const TileKey& k) const noexcept {
+            uint64_t h = k.content_hash ^ (uint64_t(k.fmt) << 1) ^ (uint64_t(k.siz) << 5) ^
+                         (uint64_t(k.pal) << 9) ^ (uint64_t(k.masks) << 13) ^ (uint64_t(k.maskt) << 17) ^
+                         (uint64_t(k.cms) << 21) ^ (uint64_t(k.cmt) << 23) ^ (uint64_t(k.tmem) << 25) ^
+                         (uint64_t(k.line) << 34) ^ (uint64_t(k.sl) << 1) ^ (uint64_t(k.tl) << 13) ^
+                         (uint64_t(k.sh) << 25) ^ (uint64_t(k.th) << 3) ^ (uint64_t(k.ia) << 7) ^ (uint64_t(k.tlut) << 11);
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+    };
+
+    struct GpuState {
+        GpuConstants consts{};
+        std::array<std::shared_ptr<TileTexture>, 3> tiles{};
+        uint8_t depthMode = 0;
+        bool blend = false;
+        int scissor[4]{};
+    };
+    struct Batch { uint32_t first = 0, count = 0; GpuState state; };
+    struct ResolvedTile { uint64_t version = ~0ull; TileKey key; std::shared_ptr<TileTexture> tex; };
+
+    F3dex2Renderer* owner_ = nullptr;
+    int scale_ = 1, w_ = 320, h_ = 240;
+    bool ready_ = false, pending_clear_ = false;
+    uint64_t frame_index_ = 0;
+    float pending_clear_color_[4]{0.f, 0.f, 0.f, 1.f};
+    std::vector<GpuVertex> vertices_;
+    std::vector<Batch> batches_;
+    std::unordered_map<TileKey, std::shared_ptr<TileTexture>, TileKeyHash> cache_;
+    std::array<ResolvedTile, 8> resolved_{};
+    GLuint prog_ = 0, vao_ = 0, vbo_ = 0, ubo_ = 0, fbo_ = 0, color_tex_ = 0, depth_rbo_ = 0, fallback_tex_ = 0;
+    size_t vbo_cap_ = 0;
+    std::string last_error_;
+
+    explicit GpuRenderer(F3dex2Renderer* owner) : owner_(owner) {}
+    ~GpuRenderer() {
+        cache_.clear();
+        if (fallback_tex_) glDeleteTextures(1, &fallback_tex_);
+        if (depth_rbo_) glDeleteRenderbuffers(1, &depth_rbo_);
+        if (color_tex_) glDeleteTextures(1, &color_tex_);
+        if (fbo_) glDeleteFramebuffers(1, &fbo_);
+        if (ubo_) glDeleteBuffers(1, &ubo_);
+        if (vbo_) glDeleteBuffers(1, &vbo_);
+        if (vao_) glDeleteVertexArrays(1, &vao_);
+        if (prog_) glDeleteProgram(prog_);
+    }
+
+    bool ready() const noexcept { return ready_; }
+
+    static GLuint compileShader(GLenum type, const char* src) {
+        GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[1024]{};
+            glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[GL33-F3DEX2] Shader error: %s\n", log);
+            glDeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    }
+
+    bool create_targets(int nw, int nh) {
+        w_ = nw; h_ = nh;
+        if (!fbo_) glGenFramebuffers(1, &fbo_);
+        if (!color_tex_) glGenTextures(1, &color_tex_);
+        if (!depth_rbo_) glGenRenderbuffers(1, &depth_rbo_);
+        glBindTexture(GL_TEXTURE_2D, color_tex_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w_, h_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth_rbo_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w_, h_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex_, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rbo_);
+        bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return ok;
+    }
+
+    bool init() {
+        static const char* kVS = R"(#version 330 core
+layout(location=0) in vec3 inPos;
+layout(location=1) in float inOow;
+layout(location=2) in vec4 inCol;
+layout(location=3) in vec2 inUv;
+layout(std140) uniform Cb {
+    vec4 primColor; vec4 envColor; vec4 blendParams;
+    ivec4 rgbMux0; ivec4 alphaMux0; ivec4 rgbMux1; ivec4 alphaMux1;
+    ivec4 tileMeta[3]; ivec4 tileWrap[3]; ivec4 tileDim[3]; ivec4 flags;
+    vec4 solidColor; vec4 solidColor2; vec4 fogColor; vec4 fogParams;
+};
+out float vOow; out vec4 vCol; out vec2 vUv; out float vFog;
+void main() {
+    gl_Position = vec4(inPos, 1.0);
+    vOow = inOow; vCol = inCol; vUv = inUv;
+    vFog = (fogParams.z > 0.5) ? clamp((inPos.z * fogParams.x + fogParams.y) / 255.0, 0.0, 1.0) : 0.0;
+})";
+
+        static const char* kFS = R"(#version 330 core
+layout(std140) uniform Cb {
+    vec4 primColor; vec4 envColor; vec4 blendParams;
+    ivec4 rgbMux0; ivec4 alphaMux0; ivec4 rgbMux1; ivec4 alphaMux1;
+    ivec4 tileMeta[3]; ivec4 tileWrap[3]; ivec4 tileDim[3]; ivec4 flags;
+    vec4 solidColor; vec4 solidColor2; vec4 fogColor; vec4 fogParams;
+};
+uniform sampler2D tex0; uniform sampler2D tex1; uniform sampler2D tex2;
+in float vOow; in vec4 vCol; in vec2 vUv; in float vFog;
+out vec4 fragColor;
+
+int wrapCoord(int c, int mask, int mode, int limit) {
+    if ((mode & 2) != 0) { if (limit > 0 && c > limit) c = limit; if (c < 0) c = 0; }
+    if (mask != 0) { int m = 1 << mask; if ((mode & 1) != 0 && (c & m) != 0) c = ~c; c = c & (m - 1); }
+    else if (c < 0) c = 0;
+    return c;
+}
+vec4 loadTile(int which, int x, int y) {
+    if (which == 1) return texelFetch(tex1, ivec2(x, y), 0);
+    if (which == 2) return texelFetch(tex2, ivec2(x, y), 0);
+    return texelFetch(tex0, ivec2(x, y), 0);
+}
+vec4 fetchWrapped(int which, int si, int ti, ivec4 meta, ivec4 wr, ivec4 dm) {
+    return loadTile(which, clamp(wrapCoord(si, meta.z, wr.x, wr.z), 0, dm.x - 1),
+                           clamp(wrapCoord(ti, meta.w, wr.y, wr.w), 0, dm.y - 1));
+}
+vec4 sampleTile(int which, vec2 uv) {
+    ivec4 meta = (which == 1) ? tileMeta[1] : ((which == 2) ? tileMeta[2] : tileMeta[0]);
+    ivec4 wr = (which == 1) ? tileWrap[1] : ((which == 2) ? tileWrap[2] : tileWrap[0]);
+    ivec4 dm = (which == 1) ? tileDim[1] : ((which == 2) ? tileDim[2] : tileDim[0]);
+    float sr = uv.x - float(meta.x) * 0.25, tr = uv.y - float(meta.y) * 0.25;
+    if (flags.y == 0) {
+        return loadTile(which, clamp(wrapCoord(int(floor(sr)), meta.z, wr.x, wr.z), 0, dm.x - 1),
+                               clamp(wrapCoord(int(floor(tr)), meta.w, wr.y, wr.w), 0, dm.y - 1));
+    }
+    float us = sr - 0.5, ut = tr - 0.5;
+    float fs0 = floor(us), ft0 = floor(ut);
+    int s0 = int(fs0), t0 = int(ft0);
+    float fs = us - fs0, ft = ut - ft0;
+    vec4 c00 = fetchWrapped(which, s0, t0, meta, wr, dm);
+    vec4 c10 = fetchWrapped(which, s0 + 1, t0, meta, wr, dm);
+    vec4 c01 = fetchWrapped(which, s0, t0 + 1, meta, wr, dm);
+    if (fs + ft <= 1.0) return c00 * (1.0 - fs - ft) + c10 * fs + c01 * ft;
+    vec4 c11 = fetchWrapped(which, s0 + 1, t0 + 1, meta, wr, dm);
+    return c11 * (fs + ft - 1.0) + c10 * (1.0 - ft) + c01 * (1.0 - fs);
+}
+vec3 pickRGB(int code, vec4 comb, vec4 t0, vec4 t1, vec4 shade) {
+    if (code == 0) return comb.rgb; if (code == 1) return t0.rgb; if (code == 2) return t1.rgb;
+    if (code == 3) return primColor.rgb; if (code == 4) return shade.rgb; if (code == 5) return envColor.rgb;
+    return vec3(0.0);
+}
+float pickA(int code, vec4 comb, vec4 t0, vec4 t1, vec4 shade) {
+    if (code == 0) return comb.a; if (code == 1) return t0.a; if (code == 2) return t1.a;
+    if (code == 3) return primColor.a; if (code == 4) return shade.a; if (code == 5) return envColor.a;
+    if (code == 6) return 1.0; return 0.0;
+}
+vec4 combineCycle(ivec4 rg, ivec4 al, vec4 comb, vec4 t0, vec4 t1, vec4 shade) {
+    vec3 A3 = (rg.x == 6) ? vec3(1.0) : ((rg.x == 7) ? vec3(0.5) : pickRGB(rg.x, comb, t0, t1, shade));
+    vec3 B3 = pickRGB(rg.y, comb, t0, t1, shade);
+    vec3 C3 = vec3(0.0); int cc = rg.z;
+    if (cc < 6) C3 = pickRGB(cc, comb, t0, t1, shade);
+    else if (cc == 7) C3 = comb.aaa; else if (cc == 8) C3 = t0.aaa; else if (cc == 9) C3 = t1.aaa;
+    else if (cc == 10) C3 = primColor.aaa; else if (cc == 11) C3 = shade.aaa; else if (cc == 12) C3 = envColor.aaa;
+    else if (cc == 14) C3 = vec3(blendParams.x);
+    vec3 D3 = (rg.w == 6) ? vec3(1.0) : pickRGB(rg.w, comb, t0, t1, shade);
+    float Aa = pickA(al.x, comb, t0, t1, shade), Ba = pickA(al.y, comb, t0, t1, shade), Da = pickA(al.w, comb, t0, t1, shade);
+    float Ca = 0.0; int ac = al.z;
+    if (ac == 1) Ca = t0.a; else if (ac == 2) Ca = t1.a; else if (ac == 3) Ca = primColor.a;
+    else if (ac == 4) Ca = shade.a; else if (ac == 5) Ca = envColor.a; else if (ac == 6) Ca = blendParams.x;
+    return vec4(clamp((A3 - B3) * C3 + D3, 0.0, 1.0), clamp((Aa - Ba) * Ca + Da, 0.0, 1.0));
+}
+vec4 runCombiner(vec2 uv, vec4 shade) {
+    vec4 t0 = sampleTile(0, uv), zero = vec4(0.0);
+    if (flags.z == 0) return combineCycle(rgbMux0, alphaMux0, zero, t0, t0, shade);
+    vec4 t1 = (flags.w != 0) ? sampleTile(1, uv) : t0;
+    vec4 comb = combineCycle(rgbMux0, alphaMux0, zero, t0, t1, shade);
+    vec4 t2 = (flags.w != 0) ? sampleTile(2, uv) : t1;
+    return combineCycle(rgbMux1, alphaMux1, comb, t1, t2, shade);
+}
+float q5(float c) { int v = int(clamp(c, 0.0, 1.0) * 31.0 + 0.5); return float((v << 3) | (v >> 2)) / 255.0; }
+void main() {
+    int mode = flags.x;
+    if (mode == 2) { fragColor = vec4(q5(solidColor.r), q5(solidColor.g), q5(solidColor.b), solidColor.a); return; }
+    if (mode == 3) {
+        int px = int(floor(gl_FragCoord.x)), sc = max(1, int(blendParams.z + 0.5));
+        vec4 c = ((px / sc) & 1) != 0 ? solidColor2 : solidColor;
+        fragColor = vec4(q5(c.r), q5(c.g), q5(c.b), 1.0); return;
+    }
+    vec2 uv = (abs(vOow) > 1e-12) ? (vUv / vOow) : vec2(0.0);
+    vec4 res = (mode == 1) ? sampleTile(0, uv) : runCombiner(uv, vCol);
+    if (fogParams.z > 0.5 && fogParams.w > 0.5) res.rgb = mix(res.rgb, fogColor.rgb, vFog);
+    if (res.a < blendParams.y) discard;
+    fragColor = res;
+})";
+
+        GLuint vs = compileShader(GL_VERTEX_SHADER, kVS), fs = compileShader(GL_FRAGMENT_SHADER, kFS);
+        if (!vs || !fs) return false;
+        prog_ = glCreateProgram();
+        glAttachShader(prog_, vs); glAttachShader(prog_, fs); glLinkProgram(prog_);
+        glDeleteShader(vs); glDeleteShader(fs);
+        GLint linked = 0; glGetProgramiv(prog_, GL_LINK_STATUS, &linked);
+        if (!linked) return false;
+
+        glUseProgram(prog_);
+        glUniformBlockBinding(prog_, glGetUniformBlockIndex(prog_, "Cb"), 0);
+        glUniform1i(glGetUniformLocation(prog_, "tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_, "tex1"), 1);
+        glUniform1i(glGetUniformLocation(prog_, "tex2"), 2);
+
+        glGenVertexArrays(1, &vao_); glGenBuffers(1, &vbo_); glGenBuffers(1, &ubo_);
+        glBindVertexArray(vao_); glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), reinterpret_cast<void*>(offsetof(GpuVertex, x)));
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), reinterpret_cast<void*>(offsetof(GpuVertex, oow)));
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), reinterpret_cast<void*>(offsetof(GpuVertex, r)));
+        glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), reinterpret_cast<void*>(offsetof(GpuVertex, so)));
+        glBindVertexArray(0);
+
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo_);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof(GpuConstants), nullptr, GL_DYNAMIC_DRAW);
+
+        uint32_t white = 0xFFFFFFFFu;
+        glGenTextures(1, &fallback_tex_); glBindTexture(GL_TEXTURE_2D, fallback_tex_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+        ready_ = create_targets(320 * scale_, 240 * scale_);
+        return ready_;
+    }
+
+    static void tileDims(const TileDesc& td, int& tw, int& th) {
+        tw = (td.sh > td.sl) ? (((td.sh - td.sl) >> 2) + 1) : 1;
+        th = (td.th > td.tl) ? (((td.th - td.tl) >> 2) + 1) : 1;
+        if (td.masks > 0) tw = std::max(tw, 1 << td.masks);
+        if (td.maskt > 0) th = std::max(th, 1 << td.maskt);
+        tw = std::clamp(tw, 1, 1024);
+        th = std::clamp(th, 1, 1024);
+    }
+    static void copyColor(float dst[4], const Color& c) {
+        dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
+    }
+
+    uint64_t hashTmem(const TileKey& k) const {
+        uint64_t h = 14695981039346656037ull;
+        const uint8_t* p = owner_->tmem_;
+        for (size_t i = 0; i < 4096u; i += 8u) { uint64_t w = 0; std::memcpy(&w, p + i, 8); h ^= w; h *= 1099511628211ull; }
+        if (k.fmt == 2) {
+            for (size_t i = 2048u; i < 4096u; i += 8u) { uint64_t w = 0; std::memcpy(&w, p + i, 8); h ^= w; h *= 1099511628211ull; }
+        }
+        return h;
+    }
+
+    std::shared_ptr<TileTexture> resolveTile(int tileIdx) {
+        const int idx = tileIdx & 7;
+        const TileDesc& td = owner_->tiles_[idx];
+        TileKey key{};
+        key.fmt = uint32_t(td.fmt); key.siz = uint32_t(td.siz); key.pal = uint32_t(td.pal);
+        key.cms = uint32_t(td.cms); key.cmt = uint32_t(td.cmt);
+        key.masks = uint32_t(td.masks); key.maskt = uint32_t(td.maskt);
+        key.line = uint32_t(td.line); key.tmem = uint32_t(td.tmem);
+        key.sl = uint32_t(td.sl); key.tl = uint32_t(td.tl);
+        key.sh = uint32_t(td.sh); key.th = uint32_t(td.th);
+        key.ia = 0u; key.tlut = (owner_->other_h_ >> 14) & 3u;
+
+        auto& res = resolved_[idx];
+        if (res.version == owner_->tmem_version_ && res.key.metaEqual(key) && res.tex) {
+            res.tex->last_used = frame_index_;
+            return res.tex;
+        }
+        key.content_hash = hashTmem(key);
+        auto it = cache_.find(key);
+        if (it != cache_.end()) {
+            it->second->last_used = frame_index_;
+            res.version = owner_->tmem_version_; res.key = key; res.tex = it->second;
+            return res.tex;
+        }
+
+        int tw = 1, th = 1;
+        tileDims(td, tw, th);
+        std::vector<uint8_t> rgba(size_t(tw) * size_t(th) * 4u);
+        for (int y = 0; y < th; ++y) {
+            for (int x = 0; x < tw; ++x) {
+                const Color c = owner_->fetch_texel(td, x, y);
+                uint8_t* p = rgba.data() + (size_t(y) * size_t(tw) + size_t(x)) * 4u;
+                p[0] = uint8_t(std::clamp(c.r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                p[1] = uint8_t(std::clamp(c.g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                p[2] = uint8_t(std::clamp(c.b, 0.0f, 1.0f) * 255.0f + 0.5f);
+                p[3] = uint8_t(std::clamp(c.a, 0.0f, 1.0f) * 255.0f + 0.5f);
+            }
+        }
+        auto tex = std::make_shared<TileTexture>();
+        tex->w = tw; tex->h = th; tex->last_used = frame_index_;
+        tex->fmt = td.fmt; tex->siz = td.siz; tex->pal = td.pal;
+        glGenTextures(1, &tex->tex);
+        glBindTexture(GL_TEXTURE_2D, tex->tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+        cache_[key] = tex;
+        while (cache_.size() > 128u) {
+            auto victim = cache_.begin();
+            for (auto ci = cache_.begin(); ci != cache_.end(); ++ci) {
+                if (ci->second->last_used < victim->second->last_used) victim = ci;
+            }
+            cache_.erase(victim);
+        }
+        res.version = owner_->tmem_version_; res.key = key; res.tex = tex;
+        return tex;
+    }
+
+    void fillTileConstants(GpuConstants& c, int tileIdx, int slot) {
+        const TileDesc& td = owner_->tiles_[tileIdx & 7];
+        const int slim = td.sh > td.sl ? ((td.sh - td.sl) >> 2) : 0;
+        const int tlim = td.th > td.tl ? ((td.th - td.tl) >> 2) : 0;
+        int tw = 1, th = 1;
+        tileDims(td, tw, th);
+        c.tileMeta[slot][0] = td.sl; c.tileMeta[slot][1] = td.tl;
+        c.tileMeta[slot][2] = td.masks; c.tileMeta[slot][3] = td.maskt;
+        c.tileWrap[slot][0] = td.cms; c.tileWrap[slot][1] = td.cmt;
+        c.tileWrap[slot][2] = slim; c.tileWrap[slot][3] = tlim;
+        c.tileDim[slot][0] = tw; c.tileDim[slot][1] = th;
+    }
+
+    void fillBaseConstants(GpuConstants& c) {
+        float r, g, b, a;
+        rgba8_to_color(owner_->prim_color_, r, g, b, a);
+        c.primColor[0] = r; c.primColor[1] = g; c.primColor[2] = b; c.primColor[3] = a;
+        rgba8_to_color(owner_->env_color_, r, g, b, a);
+        c.envColor[0] = r; c.envColor[1] = g; c.envColor[2] = b; c.envColor[3] = a;
+        c.blendParams[0] = owner_->prim_lodfrac_; c.blendParams[2] = float(scale_);
+        rgba8_to_color(owner_->fog_color_, r, g, b, a);
+        c.fogColor[0] = r; c.fogColor[1] = g; c.fogColor[2] = b; c.fogColor[3] = a;
+        c.fogParams[0] = float(owner_->fog_mul_); c.fogParams[1] = float(owner_->fog_off_);
+        c.fogParams[2] = (owner_->geom_ & G_FOG) ? 1.0f : 0.0f;
+        c.fogParams[3] = owner_->fog_blend_selected() ? 1.0f : 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            c.rgbMux0[i] = owner_->mux_.rgb[0][i]; c.alphaMux0[i] = owner_->mux_.alpha[0][i];
+            c.rgbMux1[i] = owner_->mux_.rgb[1][i]; c.alphaMux1[i] = owner_->mux_.alpha[1][i];
+        }
+    }
+
+    GpuState makeTriangleState(bool bilerp_state) {
+        GpuState st{}; fillBaseConstants(st.consts);
+        const bool two = owner_->cycle_type() == 1, mux_t1 = two && owner_->mux_t1_;
+        const int tile = owner_->tex_tile_ & 7;
+        st.tiles[0] = resolveTile(tile);
+        st.tiles[1] = mux_t1 ? resolveTile((tile + 1) & 7) : st.tiles[0];
+        st.tiles[2] = mux_t1 ? resolveTile((tile + 2) & 7) : st.tiles[0];
+        fillTileConstants(st.consts, tile, 0);
+        fillTileConstants(st.consts, mux_t1 ? ((tile + 1) & 7) : tile, 1);
+        fillTileConstants(st.consts, mux_t1 ? ((tile + 2) & 7) : tile, 2);
+        st.consts.flags[0] = 0; st.consts.flags[1] = owner_->use_bilerp(bilerp_state) ? 1 : 0;
+        st.consts.flags[2] = two ? 1 : 0; st.consts.flags[3] = mux_t1 ? 1 : 0;
+        const uint32_t ol = owner_->other_l_;
+        float cut = ((ol & 3u) != 0) ? std::max(0.25f, float(owner_->blend_color_ & 0xFFu) / 255.0f) : ((ol & 0x3000u) ? 0.5f : 0.0f);
+        const bool force_bl = (ol & 0x4000u) != 0;
+        if (force_bl) cut = std::max(cut, 0.004f);
+        st.consts.blendParams[1] = cut; st.blend = force_bl;
+        const bool ztest = (owner_->geom_ & G_ZBUFFER) && (ol & 0x10u);
+        const bool zupd = (owner_->geom_ & G_ZBUFFER) && (ol & 0x20u);
+        st.depthMode = uint8_t((ztest ? 1 : 0) | (zupd ? 2 : 0));
+        st.scissor[0] = std::clamp(owner_->sc_x0_, 0, w_); st.scissor[1] = std::clamp(owner_->sc_y0_, 0, h_);
+        st.scissor[2] = std::clamp(owner_->sc_x1_, 0, w_); st.scissor[3] = std::clamp(owner_->sc_y1_, 0, h_);
+        return st;
+    }
+
+    GpuState makeTexRectState(int tile, bool copy, bool bilerp_state) {
+        GpuState st{}; fillBaseConstants(st.consts);
+        const bool two = owner_->cycle_type() == 1, mux_t1 = !copy && two && owner_->mux_t1_;
+        tile &= 7;
+        st.tiles[0] = resolveTile(tile);
+        st.tiles[1] = mux_t1 ? resolveTile((tile + 1) & 7) : st.tiles[0];
+        st.tiles[2] = mux_t1 ? resolveTile((tile + 2) & 7) : st.tiles[0];
+        fillTileConstants(st.consts, tile, 0);
+        fillTileConstants(st.consts, mux_t1 ? ((tile + 1) & 7) : tile, 1);
+        fillTileConstants(st.consts, mux_t1 ? ((tile + 2) & 7) : tile, 2);
+        st.consts.flags[0] = copy ? 1 : 0; st.consts.flags[1] = owner_->use_bilerp(bilerp_state) ? 1 : 0;
+        st.consts.flags[2] = two ? 1 : 0; st.consts.flags[3] = mux_t1 ? 1 : 0;
+        const uint32_t ol = owner_->other_l_, force_bl = (ol & 0x4000u) != 0;
+        st.consts.blendParams[1] = copy ? 0.5f : (((ol & 3u) != 0 || (ol & 0x3000u) != 0) ? 0.5f : (force_bl ? 0.004f : 0.0f));
+        st.blend = force_bl; st.scissor[2] = w_; st.scissor[3] = h_;
+        return st;
+    }
+
+    GpuState makeFillState(bool checker) {
+        GpuState st{};
+        if (checker) {
+            float r, g, b;
+            unpack5551(uint16_t(owner_->fill_color_ >> 16), r, g, b);
+            st.consts.solidColor[0] = r; st.consts.solidColor[1] = g; st.consts.solidColor[2] = b; st.consts.solidColor[3] = 1.0f;
+            unpack5551(uint16_t(owner_->fill_color_), r, g, b);
+            st.consts.solidColor2[0] = r; st.consts.solidColor2[1] = g; st.consts.solidColor2[2] = b; st.consts.solidColor2[3] = 1.0f;
+            st.consts.flags[0] = 3;
+        } else {
+            Color out = owner_->run_combiner(Color{0.f, 0.f, 0.f, 1.f}, 0.f, 0.f, 0, false);
+            st.blend = (owner_->other_l_ & 0x4000u) != 0;
+            if (st.blend) out.a = owner_->rdp_blend_alpha(out.a);
+            copyColor(st.consts.solidColor, out); copyColor(st.consts.solidColor2, out);
+            st.consts.flags[0] = 2;
+        }
+        st.consts.blendParams[2] = float(scale_); st.scissor[2] = w_; st.scissor[3] = h_;
+        return st;
+    }
+
+    static bool sameState(const GpuState& a, const GpuState& b) {
+        return a.depthMode == b.depthMode && a.blend == b.blend &&
+               std::memcmp(a.scissor, b.scissor, sizeof(a.scissor)) == 0 &&
+               std::memcmp(&a.consts, &b.consts, sizeof(GpuConstants)) == 0 &&
+               a.tiles[0] == b.tiles[0] && a.tiles[1] == b.tiles[1] && a.tiles[2] == b.tiles[2];
+    }
+
+    GpuVertex makeVertex(const SVtx& v) const {
+        return {(v.x / float(w_)) * 2.0f - 1.0f, 1.0f - (v.y / float(h_)) * 2.0f, v.z, v.oow, v.r, v.g, v.b, v.a, v.so, v.to};
+    }
+    GpuVertex quadVertex(float sx, float sy, float s, float t) const {
+        return {(sx / float(w_)) * 2.0f - 1.0f, 1.0f - (sy / float(h_)) * 2.0f, 0.0f, 1.0f, 1.f, 1.f, 1.f, 1.f, s, t};
+    }
+    void addBatch(const GpuState& st) {
+        if (batches_.empty() || !sameState(batches_.back().state, st)) batches_.push_back({uint32_t(vertices_.size()), 0, st});
+    }
+    void appendTriangle(const SVtx& a, const SVtx& b, const SVtx& c) {
+        addBatch(makeTriangleState(((owner_->other_h_ >> 12) & 3u) != 0));
+        vertices_.push_back(makeVertex(a)); vertices_.push_back(makeVertex(b)); vertices_.push_back(makeVertex(c));
+        batches_.back().count += 3;
+    }
+    void appendQuad(const GpuState& st, const GpuVertex& a, const GpuVertex& b, const GpuVertex& c, const GpuVertex& d) {
+        addBatch(st);
+        vertices_.push_back(a); vertices_.push_back(b); vertices_.push_back(c);
+        vertices_.push_back(a); vertices_.push_back(c); vertices_.push_back(d);
+        batches_.back().count += 6;
+    }
+
+    void appendTexRect(int x0, int y0, int xs, int ys, int xe, int ye, bool flip, bool copy,
+                       int32_t base_s_fx, int32_t base_t_fx, int32_t step_s_fx, int32_t step_t_fx,
+                       int tile, bool bilerp_state) {
+        const GpuState st = makeTexRectState(tile, copy, bilerp_state);
+        const float bs = float(base_s_fx) / 65536.0f, bt = float(base_t_fx) / 65536.0f;
+        const float ss = float(step_s_fx) / 65536.0f, stp = float(step_t_fx) / 65536.0f;
+        auto uvAt = [&](float sx, float sy) -> std::array<float, 2> {
+            const float dx = sx - float(x0) - 0.5f, dy = sy - float(y0) - 0.5f;
+            return flip ? std::array<float, 2>{bs + dy * stp, bt + dx * ss} : std::array<float, 2>{bs + dx * ss, bt + dy * stp};
+        };
+        const auto u00 = uvAt(float(xs), float(ys)), u10 = uvAt(float(xe), float(ys));
+        const auto u11 = uvAt(float(xe), float(ye)), u01 = uvAt(float(xs), float(ye));
+        appendQuad(st, quadVertex(float(xs), float(ys), u00[0], u00[1]), quadVertex(float(xe), float(ys), u10[0], u10[1]),
+                       quadVertex(float(xe), float(ye), u11[0], u11[1]), quadVertex(float(xs), float(ye), u01[0], u01[1]));
+    }
+    void appendFill(int xs, int ys, int xe, int ye, bool checker) {
+        appendQuad(makeFillState(checker), quadVertex(float(xs), float(ys), 0.f, 0.f), quadVertex(float(xe), float(ys), 0.f, 0.f),
+                                           quadVertex(float(xe), float(ye), 0.f, 0.f), quadVertex(float(xs), float(ye), 0.f, 0.f));
+    }
+    void appendSolidColor(int xs, int ys, int xe, int ye, const Color& c) {
+        GpuState st{}; copyColor(st.consts.solidColor, c); copyColor(st.consts.solidColor2, c);
+        st.consts.flags[0] = 2; st.consts.blendParams[2] = float(scale_); st.scissor[2] = w_; st.scissor[3] = h_;
+        appendQuad(st, quadVertex(float(xs), float(ys), 0.f, 0.f), quadVertex(float(xe), float(ys), 0.f, 0.f),
+                       quadVertex(float(xe), float(ye), 0.f, 0.f), quadVertex(float(xs), float(ye), 0.f, 0.f));
+    }
+    bool clearFullTarget(const F3dex2Renderer::Color& c) {
+        if (!batches_.empty() || !vertices_.empty()) return false;
+        pending_clear_ = true;
+        pending_clear_color_[0] = c.r; pending_clear_color_[1] = c.g; pending_clear_color_[2] = c.b; pending_clear_color_[3] = c.a;
+        return true;
+    }
+    void beginFrame() {
+        ++frame_index_; vertices_.clear(); batches_.clear(); pending_clear_ = false;
+        if (vertices_.capacity() < 8192u) vertices_.reserve(8192u);
+    }
+    void finishFrame() {
+        const bool has_geom = !batches_.empty() && !vertices_.empty();
+        if (!has_geom && !pending_clear_) { vertices_.clear(); batches_.clear(); return; }
+        if (!fbo_ && !create_targets(320 * scale_, 240 * scale_)) { vertices_.clear(); batches_.clear(); pending_clear_ = false; return; }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glViewport(0, 0, w_, h_);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        if (pending_clear_) {
+            glClearColor(pending_clear_color_[0], pending_clear_color_[1], pending_clear_color_[2], pending_clear_color_[3]);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            pending_clear_ = false;
+        } else {
+            glClear(GL_DEPTH_BUFFER_BIT);
+        }
+        if (!has_geom) { glBindFramebuffer(GL_FRAMEBUFFER, 0); vertices_.clear(); batches_.clear(); return; }
+
+        glUseProgram(prog_); glBindVertexArray(vao_); glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        if (vertices_.size() > vbo_cap_) {
+            vbo_cap_ = vertices_.size() * 2u;
+            glBufferData(GL_ARRAY_BUFFER, vbo_cap_ * sizeof(GpuVertex), nullptr, GL_DYNAMIC_DRAW);
+        }
+        glBufferSubData(GL_ARRAY_BUFFER, 0, vertices_.size() * sizeof(GpuVertex), vertices_.data());
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo_);
+        glDisable(GL_CULL_FACE); glEnable(GL_SCISSOR_TEST);
+
+        for (const auto& batch : batches_) {
+            if (batch.count == 0) continue;
+            glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(GpuConstants), &batch.state.consts);
+            if (batch.state.depthMode & 1) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); } else glDisable(GL_DEPTH_TEST);
+            glDepthMask((batch.state.depthMode & 2) ? GL_TRUE : GL_FALSE);
+            if (batch.state.blend) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); } else glDisable(GL_BLEND);
+            glScissor(batch.state.scissor[0], batch.state.scissor[1],
+                      std::max(0, batch.state.scissor[2] - batch.state.scissor[0]),
+                      std::max(0, batch.state.scissor[3] - batch.state.scissor[1]));
+            for (int i = 0; i < 3; ++i) {
+                glActiveTexture(GL_TEXTURE0 + i);
+                glBindTexture(GL_TEXTURE_2D, (batch.state.tiles[i] && batch.state.tiles[i]->tex) ? batch.state.tiles[i]->tex : fallback_tex_);
+            }
+            glDrawArrays(GL_TRIANGLES, batch.first, batch.count);
+        }
+        glDisable(GL_SCISSOR_TEST); glDepthMask(GL_TRUE); glBindVertexArray(0); glUseProgram(0); glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        vertices_.clear(); batches_.clear();
+    }
+    void resize(int scale) {
+        scale = std::clamp(scale, 1, 3);
+        const int nw = 320 * scale, nh = 240 * scale;
+        scale_ = scale; vertices_.clear(); batches_.clear(); pending_clear_ = false; resolved_ = {};
+        if (!ready_) { w_ = nw; h_ = nh; return; }
+        if (nw == w_ && nh == h_ && color_tex_) return;
+        create_targets(nw, nh);
+    }
+    bool present(Win32Display& display) {
+        if (!ready_ || !color_tex_) return false;
+        return display.present_d3d11_texture(reinterpret_cast<void*>(uintptr_t(color_tex_)), w_, h_);
+    }
+};
+
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // Frame entry points
 // ---------------------------------------------------------------------------------------------
@@ -1109,11 +1681,18 @@ F3dex2Renderer::~F3dex2Renderer() = default;
 
 bool F3dex2Renderer::initialize_gpu(void* d3d_device, void* d3d_context) {
     gpu_.reset();
+#ifdef _WIN32
     if (!d3d_device || !d3d_context) {
         global_runtime().log_trace("[GPU] init failed: no D3D11 device/context");
         return false;
     }
+#endif
+#ifdef _WIN32
     auto gpu = std::make_unique<GpuRenderer>(this, static_cast<ID3D11Device*>(d3d_device), static_cast<ID3D11DeviceContext*>(d3d_context));
+#else
+    (void)d3d_device; (void)d3d_context;
+    auto gpu = std::make_unique<GpuRenderer>(this); gpu->resize(res_scale_);
+#endif
     if (!gpu->init()) {
         global_runtime().log_trace(std::format("[GPU] init failed: {}", gpu->last_error_.empty() ? "device/resource setup" : gpu->last_error_));
         return false;
@@ -1130,8 +1709,10 @@ bool F3dex2Renderer::present_gpu(Win32Display& display) {
     return gpu_ && gpu_->present(display);
 }
 
+
+
 void F3dex2Renderer::set_resolution_scale(int scale) {
-    scale = std::clamp(scale, 1, 4);
+    scale = std::clamp(scale, 1, 3);
     const size_t pixels = size_t(320 * scale) * size_t(240 * scale);
     if (res_scale_ == scale && (gpu_ || z_internal_.size() == pixels)) return;
     res_scale_ = scale;
@@ -1276,20 +1857,7 @@ void F3dex2Renderer::submit_dl(uint8_t* rdram, size_t rdram_size, uint32_t dl_va
     run_dl(dl_vaddr, 0);
     if (gpu_active()) gpu_->finishFrame();
     else if (res_scale_ > 1) sync_hi_fb_to_rdram();
-    if (stat_cmds_ > 1250 && d_big_logged_ < 3 && (frame_no_ % 20) == 0) { // ~10000+ byte display list
-        ++d_big_logged_;
-        auto& rt = global_runtime();
-        rt.log_trace(std::format("[F3D_DIAG] big DL cmds={} G_VTX={} (first w0={:#010x}) tri_cmds={} G_DL calls={} G_MTX={} tris_in={} drawn={}",
-            stat_cmds_, d_vtx_cmds_, d_first_vtx_w0_, d_tri_cmds_, d_dl_calls_, d_mtx_cmds_, d_tris_in_, d_drawn_));
-        rt.log_trace(std::format("[F3D_DIAG] rejected: clip/w<=0={} cull={} zbuf={} offscreen/empty={} geom={:#x} otherL={:#x} zimg={:#x} cimg={:#x}",
-            d_rej_clip_, d_rej_cull_, d_rej_z_, d_rej_off_, geom_, other_l_, zimg_, cimg_));
-        for (const auto& s : d_mtx_log_) rt.log_trace(s);
-        for (const auto& s : d_samples_) rt.log_trace(s);
-    }
-    if ((++frame_no_ % 300) == 1) {
-        global_runtime().log_trace(std::format("[F3D_NATIVE] frame={} cmds={} tris={} rects={} cimg={:#x} zimg={:#x}",
-            frame_no_, stat_cmds_, stat_tris_, stat_rects_, cimg_, zimg_));
-    }
+    ++frame_no_;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1344,13 +1912,6 @@ void F3dex2Renderer::do_vertices(uint32_t addr, int n, int v0) {
     } else {
         mat_mul(mv_.m, proj_.m, mp);
     }
-    const bool sample = n >= 3 && d_samples_.empty();
-    if (sample) {
-        auto row = [](const Mat4& m, int i) { return std::format("[{:.3f} {:.3f} {:.3f} {:.3f}]", m.m[i][0], m.m[i][1], m.m[i][2], m.m[i][3]); };
-        d_samples_.push_back(std::format("[F3D_DIAG] MV  {} {} {} {}", row(mv_, 0), row(mv_, 1), row(mv_, 2), row(mv_, 3)));
-        d_samples_.push_back(std::format("[F3D_DIAG] PRJ {} {} {} {}", row(proj_, 0), row(proj_, 1), row(proj_, 2), row(proj_, 3)));
-        d_samples_.push_back(std::format("[F3D_DIAG] viewport s=({:.1f},{:.1f}) t=({:.1f},{:.1f}) n={} v0={}", vp_sx_, vp_sy_, vp_tx_, vp_ty_, n, v0));
-    }
     for (int i = 0; i < n; ++i) {
         const uint8_t* p = rdram_ + addr + i * 16;
         const float x = float(int16_t(be16(p))), y = float(int16_t(be16(p + 2))), z = float(int16_t(be16(p + 4)));
@@ -1379,11 +1940,6 @@ void F3dex2Renderer::do_vertices(uint32_t addr, int n, int v0) {
             v.r = p[12] / 255.0f; v.g = p[13] / 255.0f; v.b = p[14] / 255.0f;
         }
         v.a = p[15] / 255.0f;
-        if (sample && i < 3) {
-            const float oow = v.w != 0.0f ? 1.0f / v.w : 0.0f;
-            d_samples_.push_back(std::format("[F3D_DIAG] vtx{} obj=({:.0f},{:.0f},{:.0f}) clip=({:.2f},{:.2f},{:.2f},{:.2f}) screen=(sx={:.1f}, sy={:.1f}, sz={:.3f}, w={:.3f})",
-                i, x, y, z, v.x, v.y, v.z, v.w, vp_tx_ + v.x * oow * vp_sx_, vp_ty_ - v.y * oow * vp_sy_, v.z * oow * 0.5f + 0.5f, v.w));
-        }
     }
 }
 
@@ -1894,6 +2450,19 @@ F3dex2Renderer::Color F3dex2Renderer::sample_tile_fixed(int tile, int32_t s_fx, 
 // ---------------------------------------------------------------------------------------------
 // Rectangles
 // ---------------------------------------------------------------------------------------------
+float F3dex2Renderer::rdp_blend_alpha(float comb_alpha) const noexcept {
+    // OTHERMODE_L bits 16..31 hold the blender muxes: PPPP AAAA MMMM BBBB (two bits per cycle).
+    // In 1-cycle mode use the first cycle's 2-bit select from each nibble.
+    const uint32_t p_sel = (other_l_ >> 30) & 3u;
+    const uint32_t a_sel = (other_l_ >> 26) & 3u;
+    const uint32_t m_sel = (other_l_ >> 22) & 3u;
+    const uint32_t b_sel = (other_l_ >> 18) & 3u;
+    if (p_sel != 0u || m_sel != 1u || b_sel != 0u) return comb_alpha; // only source-over alpha blend
+    if (a_sel == 1u) return float(fog_color_ & 0xFFu) / 255.0f;     // G_BL_A_FOG
+    if (a_sel == 3u) return 0.0f;                                   // G_BL_0
+    return comb_alpha;                                               // G_BL_A_IN (and shade alpha fallback)
+}
+
 void F3dex2Renderer::fill_rect(uint32_t w0, uint32_t w1) {
     int nx1 = int((w0 >> 12) & 0xFFF) >> 2, ny1 = int(w0 & 0xFFF) >> 2;
     int nx0 = int((w1 >> 12) & 0xFFF) >> 2, ny0 = int(w1 & 0xFFF) >> 2;
@@ -1953,7 +2522,8 @@ void F3dex2Renderer::fill_rect(uint32_t w0, uint32_t w1) {
         return;
     }
     const Color black{0, 0, 0, 1};
-    const Color out = run_combiner(black, 0, 0, 0, false);
+    Color out = run_combiner(black, 0, 0, 0, false);
+    if (other_l_ & 0x4000u) out.a = rdp_blend_alpha(out.a);
     for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x) write_fragment(x, y, out);
 }
@@ -2160,9 +2730,8 @@ void F3dex2Renderer::run_dl(uint32_t dl_vaddr, int depth) {
                 }
                 break;
             }
-            case 0x03: { // G_MOVEMEM
-                const uint8_t idx = uint8_t(w0 & 0xFF);
-                const uint32_t ofs = ((w0 >> 8) & 0xFF) * 8u;
+            case 0x03: { // G_MOVEMEM (F3DEX1: index in w0 bits 16..23)
+                const uint8_t idx = uint8_t((w0 >> 16) & 0xFF);
                 const uint32_t a = resolve_addr(w1);
                 if (idx == 0x80 && valid(a, 16)) { // G_MV_VIEWPORT
                     const float sx = float(int16_t(be16(rdram_ + a))) / 4.0f, sy = float(int16_t(be16(rdram_ + a + 2))) / 4.0f;
@@ -2171,8 +2740,8 @@ void F3dex2Renderer::run_dl(uint32_t dl_vaddr, int depth) {
                         const float s = float(res_scale_);
                         vp_sx_ = std::fabs(sx) * s; vp_sy_ = std::fabs(sy) * s; vp_tx_ = tx * s; vp_ty_ = ty * s;
                     }
-                } else if (idx == 0x86 && valid(a, 8)) { // G_MV_LIGHT
-                    const int li = int(ofs / 24u) - 2;
+                } else if (idx >= 0x86 && idx <= 0x97 && valid(a, 16)) { // G_MV_LIGHT (pairs)
+                    const int li = int(idx - 0x86) / 2;
                     if (li >= 0 && li < 9) {
                         Light& L = lights_[li];
                         L.r = rdram_[a]; L.g = rdram_[a + 1]; L.b = rdram_[a + 2];
@@ -2188,25 +2757,11 @@ void F3dex2Renderer::run_dl(uint32_t dl_vaddr, int depth) {
                 ++d_mtx_cmds_;
                 if (!valid(a, 64)) break;
                 Mat4 m; load_matrix(a, m);
-                if (d_mtx_log_.size() < 24) {
-                    auto row = [](const Mat4& q, int i) { return std::format("[{:.4f} {:.4f} {:.4f} {:.4f}]", q.m[i][0], q.m[i][1], q.m[i][2], q.m[i][3]); };
-                    d_mtx_log_.push_back(std::format("[F3D_MTX] #{} w0={:#010x} w1={:#010x} addr={:#010x} proj={} load={} push={} sp={} raw[0..3]={:#010x} {:#010x} {:#010x} {:#010x} frac[0..1]={:#010x} {:#010x}",
-                        d_mtx_cmds_, w0, w1, a, proj, load, push, mv_sp_, be32(rdram_ + a), be32(rdram_ + a + 4), be32(rdram_ + a + 8), be32(rdram_ + a + 12), be32(rdram_ + a + 32), be32(rdram_ + a + 36)));
-                    d_mtx_log_.push_back(std::format("[F3D_MTX]    m  {} {} {} {}", row(m, 0), row(m, 1), row(m, 2), row(m, 3)));
-                }
                 if (proj) {
                     if (load) proj_ = m; else mat_mul(m.m, proj_.m, proj_.m);
                 } else {
                     if (push && mv_sp_ < 10) mv_stack_[mv_sp_++] = mv_;
                     if (load) mv_ = m; else mat_mul(m.m, mv_.m, mv_.m);
-                }
-                if (d_mtx_log_.size() < 26) {
-                    const Mat4& q = proj ? proj_ : mv_;
-                    d_mtx_log_.push_back(std::format("[F3D_MTX]    -> {} now {} {} {} {}", proj ? "PRJ" : "MV",
-                        std::format("[{:.3f} {:.3f} {:.3f} {:.3f}]", q.m[0][0], q.m[0][1], q.m[0][2], q.m[0][3]),
-                        std::format("[{:.3f} {:.3f} {:.3f} {:.3f}]", q.m[1][0], q.m[1][1], q.m[1][2], q.m[1][3]),
-                        std::format("[{:.3f} {:.3f} {:.3f} {:.3f}]", q.m[2][0], q.m[2][1], q.m[2][2], q.m[2][3]),
-                        std::format("[{:.3f} {:.3f} {:.3f} {:.3f}]", q.m[3][0], q.m[3][1], q.m[3][2], q.m[3][3])));
                 }
                 break;
             }
