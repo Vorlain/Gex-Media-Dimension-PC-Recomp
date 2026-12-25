@@ -1,3 +1,4 @@
+#include "launcher_config.hpp"
 #ifdef _WIN32
 ﻿#include "launcher_config.hpp"
 #include <windows.h>

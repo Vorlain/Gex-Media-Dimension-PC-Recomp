@@ -1,4 +1,4 @@
-﻿#include "vr4300_lifter/cpp_emitter.hpp"
+#include "vr4300_lifter/cpp_emitter.hpp"
 #include "vr4300_lifter/fpu_alu_ops.hpp"
 #include "n64_analyzer/vr4300_decoder.hpp"
 #include <bit>
@@ -302,6 +302,7 @@ if(WIN32)
 else()
     find_package(SDL3 REQUIRED)
     find_package(OpenGL REQUIRED)
+    include_directories("${{CMAKE_CURRENT_SOURCE_DIR}}/include/linux_shims")
     add_library(n64_native_runtime STATIC
         "${{TOOLKIT_DIR}}/src/n64_runtime/runtime_core.cpp"
         "${{TOOLKIT_DIR}}/src/n64_runtime/os_scheduler.cpp"

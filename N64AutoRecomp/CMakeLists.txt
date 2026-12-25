@@ -35,6 +35,7 @@ if(WIN32)
 else()
     find_package(SDL3 REQUIRED)
     find_package(OpenGL REQUIRED)
+    include_directories("${CMAKE_CURRENT_SOURCE_DIR}/include/linux_shims")
     add_library(n64_native_runtime STATIC
         src/n64_runtime/runtime_core.cpp
         src/n64_runtime/os_scheduler.cpp
