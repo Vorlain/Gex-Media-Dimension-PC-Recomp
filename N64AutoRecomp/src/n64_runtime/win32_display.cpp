@@ -164,6 +164,14 @@ bool hid_read_axis(const HidDevice& dev, const uint8_t* report, uint32_t report_
             vmin = cap->LogicalMin; vmax = cap->LogicalMax;
         }
     }
+    if (vmax <= vmin && cap && cap->LogicalMin == 0 && cap->LogicalMax < 0 &&
+        cap->BitSize > 0 && cap->BitSize <= 16) {
+        // Xbox controllers declare unsigned 16-bit axes whose maximum (0xFFFF) is
+        // sign-extended to -1. Rebuild the real range from the field size instead of
+        // guessing it from the current value, which misreads positions near zero.
+        vmin = 0;
+        vmax = (LONG(1) << cap->BitSize) - 1;
+    }
     if (vmax <= vmin) {
         if (value >= -127 && value <= 127 && value != 0) { vmin = -127; vmax = 127; }
         else if (value >= 0 && value <= 255) { vmin = 0; vmax = 255; }
